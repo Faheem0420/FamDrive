@@ -990,13 +990,18 @@ async function loadPairQr() {
   const activeBase = data.url.replace(/\/pair\/[^/]+$/, "");
   $("lan-url-text").textContent = activeBase;
   const warnEl = $("lan-http-warn");
+  const warnTxt = $("lan-http-warn-text");
   if (data.lan_reachable === false && activeBase.startsWith("http://")) {
-    warnEl.textContent =
-      "Local-only mode is on, so phones on Wi-Fi can't connect yet. Turn on Remote Access or restart normally.";
+    if (warnTxt) {
+      warnTxt.textContent =
+        "Local-only mode is on, so phones on Wi-Fi can't connect yet. Turn on Remote Access to pair your phone.";
+    }
     warnEl.classList.remove("hidden");
   } else if (activeBase.startsWith("http://")) {
-    warnEl.textContent =
-      "Connected on home Wi-Fi. Turn on Remote Access for secure access away from home.";
+    if (warnTxt) {
+      warnTxt.textContent =
+        "Phone not loading on Wi-Fi? Your firewall or router may block local links. Turn on Remote Access to pair right away.";
+    }
     warnEl.classList.remove("hidden");
   } else {
     warnEl.classList.add("hidden");
@@ -1012,6 +1017,7 @@ async function refreshTunnelStatus() {
   const topDot = $("topbar-tunnel-dot");
   const topTxt = $("topbar-tunnel-text");
   const mobTxt = $("mob-tunnel-status");
+  const qrRemoteBtn = $("btn-qr-remote");
 
   errEl.classList.toggle("hidden", !snap.error);
   errEl.textContent = snap.error || "";
@@ -1037,6 +1043,10 @@ async function refreshTunnelStatus() {
     btn.textContent = "Stop";
     btn.className = "btn secondary pill-btn";
     btn.disabled = false;
+    if (qrRemoteBtn) {
+      qrRemoteBtn.textContent = "Connecting...";
+      qrRemoteBtn.disabled = true;
+    }
     urlBox.classList.add("hidden");
   } else if (snap.status === "error") {
     pill.textContent = "Couldn't Connect";
@@ -1047,6 +1057,10 @@ async function refreshTunnelStatus() {
     btn.textContent = "Try Again";
     btn.className = "btn primary pill-btn";
     btn.disabled = false;
+    if (qrRemoteBtn) {
+      qrRemoteBtn.textContent = "Turn On Remote Access";
+      qrRemoteBtn.disabled = false;
+    }
     urlBox.classList.add("hidden");
   } else {
     pill.textContent = "Home Wi-Fi Only";
@@ -1057,6 +1071,10 @@ async function refreshTunnelStatus() {
     btn.textContent = "Turn On Remote Access";
     btn.className = "btn primary pill-btn";
     btn.disabled = false;
+    if (qrRemoteBtn) {
+      qrRemoteBtn.textContent = "Turn On Remote Access";
+      qrRemoteBtn.disabled = false;
+    }
     urlBox.classList.add("hidden");
   }
 
@@ -1085,6 +1103,11 @@ $("btn-tunnel-toggle").addEventListener("click", async () => {
   } catch (err) {
     showToast(err.message);
   }
+});
+
+$("btn-qr-remote").addEventListener("click", () => {
+  showToast("Turning on Remote Access... QR will update automatically");
+  $("btn-tunnel-toggle").click();
 });
 
 $("btn-tunnel-copy").addEventListener("click", async () => {

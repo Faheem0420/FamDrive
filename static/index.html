@@ -455,13 +455,19 @@
               <h2>Pair Your Phone</h2>
               <button id="btn-refresh-qr" class="btn ghost small pill-btn" type="button">New QR</button>
             </div>
-            <p class="muted small mt-xs">Scan this one-time QR code to sign in on your phone instantly. Works on home Wi-Fi or automatically over Remote Access.</p>
+            <p class="muted small mt-xs">Scan this one-time QR code to open FamCloud on your phone. Works on home Wi-Fi or from anywhere once Remote Access is on.</p>
             <div id="qr-container" class="qr-box">Loading QR...</div>
             <div class="row-between small muted mt-sm">
               <span>Current Link:</span>
               <code id="lan-url-text" class="mono tiny">...</code>
             </div>
-            <p id="lan-http-warn" class="http-warn hidden mt-xs">Connected on home Wi-Fi. Turn on Remote Access for secure access away from home.</p>
+            <div id="lan-http-warn" class="pair-notice hidden mt-sm">
+              <div class="pair-notice-copy">
+                <svg class="icon icon-sm pair-notice-icon"><use href="#ic-smartphone"/></svg>
+                <span id="lan-http-warn-text">Phone not loading on Wi-Fi? Your firewall or router may block local links. Turn on Remote Access to pair right away.</span>
+              </div>
+              <button id="btn-qr-remote" class="btn secondary small pill-btn" type="button">Turn On Remote Access</button>
+            </div>
           </div>
 
           <div class="card stack">
