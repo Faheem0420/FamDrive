@@ -1,4 +1,5 @@
 """Lightweight thread-safe SQLite wrapper for FamDrive."""
+import os
 from pathlib import Path
 import sqlite3
 import threading
@@ -51,9 +52,15 @@ class Database:
         self.db_path = Path(db_path)
         self.lock = threading.Lock()
         self.conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        if os.name != "nt" and self.db_path.exists():
+            try:
+                os.chmod(self.db_path, 0o600)
+            except OSError:
+                pass
         self.conn.row_factory = sqlite3.Row
         with self.lock:
             self.conn.execute("PRAGMA journal_mode=WAL;")
+            self.conn.execute("PRAGMA secure_delete=ON;")
             self.conn.executescript(SCHEMA)
             self.conn.commit()
 

@@ -29,6 +29,23 @@ body {
 .full { width: 100%; }
 .divider { border: 0; border-top: 1px solid var(--border); margin: 0.5rem 0; }
 .error-text { color: var(--danger); font-size: 0.875rem; }
+.success-text { color: var(--green); font-size: 0.875rem; }
+.saved-text { color: var(--green); font-weight: 600; }
+.justify-between { justify-content: space-between; }
+.mt-xs { margin-top: 0.5rem; }
+.mt-sm { margin-top: 0.75rem; }
+.mt-md { margin-top: 1rem; }
+.ml-xs { margin-left: 0.4rem; }
+.min-w-0 { min-width: 0; }
+.full-audio { width: 100%; }
+.http-warn {
+  background: #fffbeb;
+  color: #92400e;
+  border: 1px solid #fde68a;
+  border-radius: 8px;
+  padding: 0.5rem 0.7rem;
+  font-size: 0.78rem;
+}
 .link-like { cursor: pointer; }
 
 input[type="text"], input[type="password"], input[type="search"], input[type="number"] {
@@ -95,6 +112,19 @@ input[type="text"], input[type="password"], input[type="search"], input[type="nu
 
 .progress-track { height: 7px; background: #e2e8f0; border-radius: 999px; overflow: hidden; }
 .progress-fill { height: 100%; background: var(--primary); transition: width 0.2s; }
+.progress-native {
+  appearance: none;
+  -webkit-appearance: none;
+  width: 100%;
+  height: 7px;
+  border: 0;
+  border-radius: 999px;
+  background: #e2e8f0;
+  overflow: hidden;
+}
+.progress-native::-webkit-progress-bar { background: #e2e8f0; border-radius: 999px; }
+.progress-native::-webkit-progress-value { background: var(--primary); border-radius: 999px; }
+.progress-native::-moz-progress-bar { background: var(--primary); border-radius: 999px; }
 
 .main-area { flex: 1; padding: 1.25rem 1.75rem 5rem; max-width: 1200px; width: 100%; }
 .topbar { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; margin-bottom: 1.25rem; flex-wrap: wrap; }
@@ -203,4 +233,37 @@ input[type="text"], input[type="password"], input[type="search"], input[type="nu
   body * { visibility: hidden; }
   #recovery-print-area, #recovery-print-area * { visibility: visible; }
   #recovery-print-area { position: fixed; left: 1rem; top: 1rem; right: 1rem; }
+}
+
+.pair-page {
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  display: flex;
+  min-height: 100vh;
+  align-items: center;
+  justify-content: center;
+  background: var(--bg);
+  margin: 0;
+  padding: 1rem;
+}
+.pair-card {
+  background: var(--surface);
+  padding: 2rem;
+  border-radius: 14px;
+  border: 1px solid var(--border);
+  max-width: 360px;
+  width: 100%;
+  text-align: center;
+}
+.pair-title { margin-top: 0; margin-bottom: 0.5rem; }
+.pair-desc { color: var(--muted); font-size: 0.95rem; margin-bottom: 1.25rem; }
+.pair-btn {
+  width: 100%;
+  padding: 0.85rem;
+  border: 0;
+  border-radius: 8px;
+  background: var(--primary);
+  color: #fff;
+  font-weight: 700;
+  font-size: 1rem;
+  cursor: pointer;
 }

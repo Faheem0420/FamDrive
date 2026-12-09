@@ -1,8 +1,11 @@
 """Transparent, SHA-256-verified lossless compression engine (FMC1 + seekable FMC2)."""
 import hashlib
 import io
+import os
 from pathlib import Path
+import shutil
 import struct
+import tempfile
 import threading
 import zlib
 
@@ -439,9 +442,9 @@ def decompress_file(path: Path) -> bytes:
 
 
 def _unique_logical_base(directory: Path, filename: str) -> Path:
-    clean = strip_fmc_suffixes(Path(filename.replace("\\", "/")).name)
-    if not clean or clean in (".", "..") or "/" in clean or "\\" in clean or ":" in clean or "\x00" in clean:
-        raise ValueError("Invalid file name")
+    from . import files as _files
+
+    clean = _files.sanitize_name(filename)
     candidate = directory / clean
     if not candidate.exists() and not candidate.with_name(candidate.name + FMC_EXT).exists():
         return candidate
@@ -457,21 +460,103 @@ def _unique_logical_base(directory: Path, filename: str) -> Path:
 
 def write_maybe_compressed(directory: Path, filename: str, raw: bytes, enabled: bool = True) -> Path:
     """Write `raw` atomically to `directory`, storing `.fmc` if lossless compression saves >=5%."""
-    base_path = _unique_logical_base(directory, filename)
+    from . import files as _files
+
+    clean = _files.sanitize_name(filename)
     if enabled:
-        out_bytes, did_compress, _ = compress_bytes(raw, base_path.name)
+        out_bytes, did_compress, _ = compress_bytes(raw, clean)
     else:
         out_bytes, did_compress = raw, False
 
-    final_path = base_path.with_name(base_path.name + FMC_EXT) if did_compress else base_path
-    tmp_path = final_path.with_name(final_path.name + ".famtmp")
+    fd, tmp_name = tempfile.mkstemp(dir=directory, prefix=".wmc_", suffix=".famtmp")
+    os.close(fd)
+    tmp_path = Path(tmp_name)
     try:
         tmp_path.write_bytes(out_bytes)
-        tmp_path.replace(final_path)
+        with _files.PATH_RESERVE_LOCK:
+            base_path = _unique_logical_base(directory, clean)
+            final_path = base_path.with_name(base_path.name + FMC_EXT) if did_compress else base_path
+            tmp_path.replace(final_path)
     except Exception:
         if tmp_path.exists():
             tmp_path.unlink()
         raise
+    return final_path
+
+
+def write_maybe_compressed_from_file(
+    directory: Path,
+    filename: str,
+    src_tmp_path: Path,
+    total_size: int,
+    enabled: bool = True,
+    min_free_bytes: int = 1024 * 1024 * 1024,
+) -> Path:
+    """Move/compress `src_tmp_path` into `directory` in O(1) RAM without full-file buffering."""
+    from . import files as _files
+
+    clean = _files.sanitize_name(filename)
+    _files.check_free_disk_space(directory, total_size, min_free_bytes)
+
+    tmp_fmc: Path | None = None
+    did_compress = False
+
+    if enabled and should_try_compress(clean, total_size):
+        if _is_jpeg_name(clean):
+            raw = src_tmp_path.read_bytes()
+            framed, did_jxl, _ = compress_bytes(raw, clean)
+            if did_jxl:
+                fd, tmp_name = tempfile.mkstemp(dir=directory, prefix=".fmc_", suffix=".famtmp")
+                os.close(fd)
+                tmp_fmc = Path(tmp_name)
+                try:
+                    tmp_fmc.write_bytes(framed)
+                    did_compress = True
+                except Exception:
+                    if tmp_fmc.exists():
+                        tmp_fmc.unlink()
+                    raise
+        elif probe_compressible_file(src_tmp_path, total_size):
+            fd, tmp_name = tempfile.mkstemp(dir=directory, prefix=".fmc_", suffix=".famtmp")
+            os.close(fd)
+            tmp_fmc = Path(tmp_name)
+            try:
+                did_stream, _ = compress_stream_to_fmc(
+                    _iter_file_chunks(src_tmp_path), total_size, tmp_fmc, clean
+                )
+                if did_stream:
+                    did_compress = True
+                else:
+                    if tmp_fmc.exists():
+                        tmp_fmc.unlink()
+                    tmp_fmc = None
+            except Exception:
+                if tmp_fmc.exists():
+                    tmp_fmc.unlink()
+                raise
+
+    try:
+        with _files.PATH_RESERVE_LOCK:
+            base_path = _unique_logical_base(directory, clean)
+            if did_compress and tmp_fmc is not None:
+                final_path = base_path.with_name(base_path.name + FMC_EXT)
+                tmp_fmc.replace(final_path)
+            else:
+                final_path = base_path
+                try:
+                    src_tmp_path.replace(final_path)
+                except OSError:
+                    shutil.move(str(src_tmp_path), str(final_path))
+    except Exception:
+        if tmp_fmc is not None and tmp_fmc.exists():
+            tmp_fmc.unlink()
+        raise
+
+    if src_tmp_path.exists():
+        try:
+            src_tmp_path.unlink()
+        except OSError:
+            pass
     return final_path
 
 
@@ -486,13 +571,15 @@ def _iter_file_chunks(path: Path, chunk_size: int = FRAME_SIZE):
 
 def compress_existing_files(storage_dir: Path) -> dict:
     """Retroactively compress existing uncompressed compressible files via O(1) streaming."""
+    from . import files as _files
+
     root = storage_dir.resolve()
     scanned = 0
     compressed = 0
     saved_bytes = 0
 
     for p in list(root.rglob("*")):
-        if p.is_symlink() or not p.is_file() or p.name.endswith(".famtmp") or is_fmc_path(p):
+        if _files.is_link_or_junction(p) or not p.is_file() or p.name.endswith(".famtmp") or is_fmc_path(p):
             continue
         scanned += 1
         size = p.stat().st_size
@@ -502,12 +589,17 @@ def compress_existing_files(storage_dir: Path) -> dict:
         if fmc_path.exists():
             continue
 
+        fd, tmp_name = tempfile.mkstemp(dir=p.parent, prefix=".opt_", suffix=".famtmp")
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+
         if _is_jpeg_name(p.name):
             raw = p.read_bytes()
             framed, did_compress, info = compress_bytes(raw, p.name)
             if not did_compress:
+                if tmp_path.exists():
+                    tmp_path.unlink()
                 continue
-            tmp_path = fmc_path.with_name(fmc_path.name + ".famtmp")
             try:
                 tmp_path.write_bytes(framed)
                 tmp_path.replace(fmc_path)
@@ -517,8 +609,9 @@ def compress_existing_files(storage_dir: Path) -> dict:
                 raise
         else:
             if not probe_compressible_file(p, size):
+                if tmp_path.exists():
+                    tmp_path.unlink()
                 continue
-            tmp_path = fmc_path.with_name(fmc_path.name + ".famtmp")
             try:
                 did_compress, info = compress_stream_to_fmc(_iter_file_chunks(p), size, tmp_path, p.name)
                 if not did_compress:
