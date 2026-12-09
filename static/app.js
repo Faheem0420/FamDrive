@@ -288,14 +288,17 @@ $("mob-btn-new-folder").addEventListener("click", () => {
 
 function renderStorageStats(s) {
   if (!s) return;
-  const total = Math.max(s.disk_total_bytes, 1);
-  const diskUsedPct = Math.min(100, Math.max(0, Math.round(((total - s.disk_free_bytes) / total) * 100)));
+  const total = Math.max(s.disk_total_bytes || 0, 1);
+  const usedBytes = Math.max(s.used_bytes || 0, 0);
+  const freeBytes = Math.max(s.disk_free_bytes || 0, 0);
+  const cloudCapacity = Math.max(usedBytes + freeBytes, 1);
+  const cloudPctRaw = (usedBytes / cloudCapacity) * 100;
   const circ = 402.12; // 2 * pi * 64
-  const arcLen = (diskUsedPct / 100) * circ;
+  const arcLen = usedBytes > 0 ? Math.min(1, Math.max(0.02, cloudPctRaw / 100)) * circ : 0;
   const offset = Math.max(0, circ - arcLen);
 
   $("storage-ring-arc").setAttribute("stroke-dashoffset", offset.toFixed(2));
-  if (diskUsedPct >= 6) {
+  if (cloudPctRaw >= 6) {
     const tipDash = 22;
     const tipStart = Math.max(0, arcLen - tipDash);
     $("storage-ring-tip").setAttribute("stroke-dasharray", `${tipDash} ${Math.ceil(circ + 1)}`);
@@ -304,13 +307,17 @@ function renderStorageStats(s) {
     $("storage-ring-tip").setAttribute("stroke-dasharray", "0 403");
   }
 
-  $("storage-pct").textContent = `${diskUsedPct}%`;
-  $("storage-used-gb").textContent = `${fmtBytes(s.used_bytes)}`;
-  $("storage-total-gb").textContent = `${fmtBytes(s.disk_free_bytes)} free`;
+  let pctText = "0%";
+  if (usedBytes > 0) {
+    pctText = cloudPctRaw < 1 ? "<1%" : `${Math.min(100, Math.round(cloudPctRaw))}%`;
+  }
+  $("storage-pct").textContent = pctText;
+  $("storage-used-gb").textContent = `${fmtBytes(usedBytes)} used`;
+  $("storage-total-gb").textContent = `of ${fmtBytes(cloudCapacity)}`;
   $("storage-meta-sub").textContent =
     s.compressed_files > 0
-      ? `${s.compressed_files} file(s) shrunk • ${fmtBytes(s.disk_free_bytes)} free`
-      : `${fmtBytes(s.disk_free_bytes)} free of ${fmtBytes(total)}`;
+      ? `${fmtBytes(freeBytes)} free on this computer (${s.compressed_files} file${s.compressed_files === 1 ? "" : "s"} shrunk)`
+      : `${fmtBytes(freeBytes)} free on this computer (${fmtBytes(total)} drive)`;
 
   const savedPill = $("storage-saved-pill");
   if (s.saved_bytes > 0) {
@@ -321,12 +328,10 @@ function renderStorageStats(s) {
   }
 
   const cats = s.categories || { video: 0, image: 0, docs: 0, other: 0 };
-  const denom = Math.max(s.used_bytes || 0, 1);
-  const pctFor = (val) => (s.used_bytes > 0 ? `${Math.round((val / denom) * 100)}%` : "0%");
-  $("cat-video").textContent = pctFor(cats.video || 0);
-  $("cat-image").textContent = pctFor(cats.image || 0);
-  $("cat-docs").textContent = pctFor(cats.docs || 0);
-  $("cat-other").textContent = pctFor(cats.other || 0);
+  $("cat-video").textContent = fmtBytes(cats.video || 0);
+  $("cat-image").textContent = fmtBytes(cats.image || 0);
+  $("cat-docs").textContent = fmtBytes(cats.docs || 0);
+  $("cat-other").textContent = fmtBytes(cats.other || 0);
 }
 
 async function refreshStorage() {
