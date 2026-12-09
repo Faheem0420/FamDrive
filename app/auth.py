@@ -149,19 +149,23 @@ def reset_password(db: Database) -> bool:
         return cur.rowcount > 0
 
 
-def create_pair_token(db: Database, ttl_seconds: int = 300, revoke_existing: bool = True) -> str:
+def create_pair_token(db: Database, ttl_seconds: int = 300, max_active: int = 3) -> str:
     now = time.time()
     token = secrets.token_urlsafe(18)
     token_hash = _hash_session_token(token)
     with db.lock:
-        if revoke_existing:
-            db.conn.execute("DELETE FROM pair_tokens WHERE expires_at <= ? OR used = 1 OR used = 0", (now,))
-        else:
-            db.conn.execute("DELETE FROM pair_tokens WHERE expires_at <= ? OR used = 1", (now,))
+        db.conn.execute("DELETE FROM pair_tokens WHERE expires_at <= ? OR used = 1", (now,))
         db.conn.execute(
             "INSERT INTO pair_tokens(token, created_at, expires_at, used) VALUES(?, ?, ?, 0)",
             (token_hash, now, now + ttl_seconds),
         )
+        if max_active > 0:
+            db.conn.execute(
+                "DELETE FROM pair_tokens WHERE used = 0 AND token NOT IN ("
+                "SELECT token FROM pair_tokens WHERE used = 0 ORDER BY created_at DESC LIMIT ?"
+                ")",
+                (max_active,),
+            )
         db.conn.commit()
     return token
 

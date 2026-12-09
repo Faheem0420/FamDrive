@@ -1,5 +1,6 @@
 """Built-in Cloudflare Tunnel manager (pinned SHA-256, safe binary lookup, strict URLs, minimal env)."""
 import atexit
+from collections import deque
 import hashlib
 import os
 from pathlib import Path
@@ -17,6 +18,7 @@ import urllib.request
 import weakref
 
 TRYCLOUDFLARE_RE = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com", re.IGNORECASE)
+_ERR_LINE_RE = re.compile(r"\b(ERR|FTL|failed|error|unable|timeout|timed out|x509)\b", re.IGNORECASE)
 _DOWNLOAD_LOCK = threading.Lock()
 
 CLOUDFLARED_VERSION = "2026.12.0"
@@ -37,6 +39,11 @@ _ALLOWED_ENV_KEYS = (
     "TMP",
     "USERPROFILE",
     "HOME",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PROGRAMDATA",
     "HTTP_PROXY",
     "HTTPS_PROXY",
     "NO_PROXY",
@@ -263,6 +270,7 @@ class TunnelManager:
         self.mode: str | None = None
         self.proc: subprocess.Popen | None = None
         self._generation = 0
+        self._recent_logs: deque[str] = deque(maxlen=15)
 
         self_ref = weakref.ref(self)
 
@@ -282,6 +290,7 @@ class TunnelManager:
                 "error": self.error,
                 "mode": self.mode,
                 "binary_ready": ready,
+                "logs": list(self._recent_logs)[-6:],
             }
 
     def start(self, token: str | None = None, custom_url: str | None = None) -> dict:
@@ -296,6 +305,7 @@ class TunnelManager:
                     "error": self.error,
                     "mode": self.mode,
                     "binary_ready": bool(self.binary_override) or (find_cloudflared(self.bin_dir) is not None),
+                    "logs": list(self._recent_logs)[-6:],
                 }
             self._generation += 1
             gen = self._generation
@@ -303,6 +313,7 @@ class TunnelManager:
             self.public_url = None
             self.mode = "named" if eff_token else "quick"
             self.status = "starting"
+            self._recent_logs.clear()
 
         threading.Thread(
             target=self._run_worker,
@@ -312,9 +323,12 @@ class TunnelManager:
         return self.snapshot()
 
     def _run_worker(self, gen: int, token: str | None, custom_url: str | None) -> None:
+        proc: subprocess.Popen | None = None
+        log_path = self.bin_dir.parent / "tunnel.log"
         try:
             if self.binary_override:
                 cmd_prefix = list(self.binary_override)
+                proto_args: list[str] = []
             else:
                 binary = find_cloudflared(self.bin_dir)
                 if binary is None:
@@ -324,6 +338,10 @@ class TunnelManager:
                         self.status = "downloading"
                     binary = ensure_cloudflared(self.bin_dir)
                 cmd_prefix = [str(binary)]
+                proto = (os.environ.get("FAMDRIVE_TUNNEL_PROTOCOL") or "http2").strip().lower()
+                if proto not in ("http2", "quic", "auto"):
+                    proto = "http2"
+                proto_args = ["--protocol", proto]
 
             with self.lock:
                 if gen != self._generation:
@@ -332,21 +350,42 @@ class TunnelManager:
 
             env = _build_cloudflared_env(token)
             if token:
-                cmd = [*cmd_prefix, "tunnel", "--no-autoupdate", "run"]
+                cmd = [*cmd_prefix, "tunnel", "--no-autoupdate", *proto_args, "run"]
             else:
-                cmd = [*cmd_prefix, "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{self.local_port}"]
+                cmd = [
+                    *cmd_prefix,
+                    "tunnel",
+                    "--no-autoupdate",
+                    *proto_args,
+                    "--url",
+                    f"http://127.0.0.1:{self.local_port}",
+                ]
 
             kwargs = {
                 "stdout": subprocess.PIPE,
                 "stderr": subprocess.STDOUT,
                 "text": True,
+                "encoding": "utf-8",
+                "errors": "replace",
                 "bufsize": 1,
                 "env": env,
             }
             if sys.platform == "win32":
                 kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
-            proc = subprocess.Popen(cmd, **kwargs)
+            for attempt in range(4):
+                try:
+                    proc = subprocess.Popen(cmd, **kwargs)
+                    break
+                except OSError as exc:
+                    winerr = getattr(exc, "winerror", None)
+                    if isinstance(exc, PermissionError) or winerr in (5, 32):
+                        if attempt < 3:
+                            time.sleep(0.5)
+                            continue
+                    raise
+
+            assert proc is not None
             with self.lock:
                 if gen != self._generation:
                     proc.terminate()
@@ -356,19 +395,50 @@ class TunnelManager:
                     self.public_url = custom_url
                     self.status = "running"
 
+            try:
+                log_path.parent.mkdir(parents=True, exist_ok=True)
+                log_file = log_path.open("w", encoding="utf-8", errors="replace")
+            except OSError:
+                log_file = None
+
             last_line = ""
-            if proc.stdout is not None:
-                for line in proc.stdout:
-                    text = line.strip()
-                    if text:
+            last_err_line = ""
+            try:
+                if proc.stdout is not None:
+                    for line in proc.stdout:
+                        text = line.strip()
+                        if not text:
+                            continue
                         last_line = text
-                    if not token:
-                        match = TRYCLOUDFLARE_RE.search(text)
-                        if match:
-                            with self.lock:
-                                if gen == self._generation:
-                                    self.public_url = match.group(0)
-                                    self.status = "running"
+                        if _ERR_LINE_RE.search(text):
+                            last_err_line = text
+                        with self.lock:
+                            if gen == self._generation:
+                                self._recent_logs.append(text)
+                        if log_file is not None:
+                            try:
+                                log_file.write(text + "\n")
+                                log_file.flush()
+                            except OSError:
+                                pass
+                        if not token:
+                            match = TRYCLOUDFLARE_RE.search(text)
+                            if match:
+                                with self.lock:
+                                    if gen == self._generation:
+                                        self.public_url = match.group(0)
+                                        self.status = "running"
+            finally:
+                if log_file is not None:
+                    try:
+                        log_file.close()
+                    except OSError:
+                        pass
+                if proc.stdout is not None:
+                    try:
+                        proc.stdout.close()
+                    except OSError:
+                        pass
 
             rc = proc.wait()
             with self.lock:
@@ -380,15 +450,22 @@ class TunnelManager:
                     self.error = (
                         f"Tunnel closed unexpectedly (code {rc})"
                         if was_running
-                        else (last_line or f"cloudflared exited with code {rc}")
+                        else (last_err_line or last_line or f"cloudflared exited with code {rc}")
                     )
+                    print(f"  [!] Tunnel stopped: {self.error}")
         except Exception as exc:
+            if proc is not None:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
             with self.lock:
                 if gen == self._generation:
                     self.proc = None
                     self.public_url = None
                     self.status = "error"
                     self.error = str(exc)
+                    print(f"  [!] Tunnel error: {self.error}")
 
     def wait_until_ready(self, timeout_s: float = 30.0) -> str | None:
         deadline = time.monotonic() + timeout_s

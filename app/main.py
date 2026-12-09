@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import socket
 import tempfile
 from urllib.parse import quote, urlparse
 
@@ -309,6 +310,7 @@ def create_app(base_dir: Path | None = None, *, testing: bool = False) -> FastAP
     app.state.db = db
     app.state.vault = vault
     app.state.tunnel = tunnel
+    app.state.bind_host = "0.0.0.0"
 
     def is_https_request(request: Request) -> bool:
         if request.url.scheme == "https":
@@ -329,6 +331,13 @@ def create_app(base_dir: Path | None = None, *, testing: bool = False) -> FastAP
         lan_ip = detect_lan_ip()
         if lan_ip:
             allowed.add(lan_ip.lower())
+        try:
+            for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+                addr = info[4][0]
+                if addr:
+                    allowed.add(addr.lower())
+        except OSError:
+            pass
         pub_url = tunnel.snapshot().get("public_url") or os.environ.get("FAMDRIVE_PUBLIC_URL") or ""
         if pub_url:
             try:
@@ -577,6 +586,7 @@ def create_app(base_dir: Path | None = None, *, testing: bool = False) -> FastAP
             "setup_complete": setup_done,
             "authenticated": True,
             "lan_ip": detect_lan_ip(),
+            "lan_reachable": getattr(app.state, "bind_host", "0.0.0.0") in ("0.0.0.0", "::"),
             "port": cfg.port,
             "vault_initialized": vault.is_initialized(),
             "vault_unlocked": vault.is_unlocked(token),
@@ -661,6 +671,7 @@ def create_app(base_dir: Path | None = None, *, testing: bool = False) -> FastAP
             "token": token,
             "url": pair_url,
             "lan_url": lan_base,
+            "lan_reachable": getattr(app.state, "bind_host", "0.0.0.0") in ("0.0.0.0", "::"),
             "qr_svg": qr.make_qr_svg(pair_url),
             "expires_in": 300,
         }

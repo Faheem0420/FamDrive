@@ -43,14 +43,33 @@ class FamDriveTests(unittest.TestCase):
         self._setup_and_login("alpha123")
         self.assertEqual(self.client.get("/api/files").status_code, 200)
 
-        # Generate single-use QR pairing token (stored hashed in DB)
+        # Generate up to 3 active QR pairing tokens without clobbering the previous one immediately
+        t1 = self.client.post("/api/auth/pair-token").json()["token"]
+        t2 = self.client.post("/api/auth/pair-token").json()["token"]
+        t3 = self.client.post("/api/auth/pair-token").json()["token"]
         pair_data = self.client.post("/api/auth/pair-token").json()
-        self.assertIn("<svg", pair_data["qr_svg"])
+        self.assertTrue(pair_data["lan_reachable"])
         token = pair_data["token"]
-        stored_row = self.app.state.db.fetchone("SELECT token FROM pair_tokens")
+        # Oldest token beyond max_active=3 pruned; newest 3 active
+        self.assertEqual(
+            self.app.state.db.fetchone("SELECT COUNT(*) AS c FROM pair_tokens WHERE used = 0")["c"],
+            3,
+        )
+        self.assertFalse(auth.consume_pair_token(self.app.state.db, t1))
+        self.assertTrue(auth.consume_pair_token(self.app.state.db, t2))
+        self.assertTrue(auth.consume_pair_token(self.app.state.db, t3))
+        self.assertIn("<svg", pair_data["qr_svg"])
+        stored_row = self.app.state.db.fetchone("SELECT token FROM pair_tokens WHERE used = 0")
         self.assertIsNotNone(stored_row)
         self.assertNotEqual(stored_row["token"], token)
         self.assertEqual(len(stored_row["token"]), 64)
+
+        # lan_reachable reflects app.state.bind_host
+        self.app.state.bind_host = "127.0.0.1"
+        self.assertFalse(self.client.post("/api/auth/pair-token").json()["lan_reachable"])
+        # Re-issue clean token and restore default bind_host
+        self.app.state.bind_host = "0.0.0.0"
+        token = self.client.post("/api/auth/pair-token").json()["token"]
 
         # Logout current client and verify unauthenticated
         self.client.post("/api/auth/logout")
@@ -366,6 +385,28 @@ class FamDriveTests(unittest.TestCase):
         pair_local = self.client.post("/api/auth/pair-token").json()
         self.assertTrue(pair_local["url"].startswith("http://"))
         self.assertNotIn("trycloudflare.com", pair_local["url"])
+
+        # Mock failing tunnel captures real ERR line even if followed by trailing INFO line
+        fail_cf = self.base / "fail_cloudflared.py"
+        fail_cf.write_text(
+            "import sys\n"
+            "sys.stderr.write('failed to request quick Tunnel: simulated firewall block\\n')\n"
+            "sys.stderr.write('INF cleaning up state\\n')\n"
+            "sys.stderr.flush()\n"
+            "sys.exit(1)\n",
+            encoding="utf-8",
+        )
+        self.app.state.tunnel.binary_override = [sys.executable, str(fail_cf)]
+        self.client.post("/api/tunnel/start")
+        err_snap = None
+        for _ in range(30):
+            err_snap = self.client.get("/api/tunnel/status").json()
+            if err_snap["status"] == "error":
+                break
+            time.sleep(0.1)
+        self.assertEqual(err_snap["status"], "error")
+        self.assertIn("simulated firewall block", err_snap["error"])
+        self.assertTrue(any("simulated firewall block" in line for line in err_snap["logs"]))
 
     def test_lossless_compression_engine(self):
         self._setup_and_login()

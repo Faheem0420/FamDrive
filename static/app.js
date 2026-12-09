@@ -485,7 +485,18 @@ async function loadPairQr() {
   $("qr-container").innerHTML = data.qr_svg;
   const activeBase = data.url.replace(/\/pair\/[^/]+$/, "");
   $("lan-url-text").textContent = activeBase;
-  $("lan-http-warn").classList.toggle("hidden", !activeBase.startsWith("http://"));
+  const warnEl = $("lan-http-warn");
+  if (data.lan_reachable === false && activeBase.startsWith("http://")) {
+    warnEl.textContent =
+      "Server started in local-only mode (127.0.0.1) — phone cannot reach Wi-Fi IP. Start Remote Tunnel or restart without --local-only.";
+    warnEl.classList.remove("hidden");
+  } else if (activeBase.startsWith("http://")) {
+    warnEl.textContent =
+      "Using plain HTTP on local Wi-Fi — only pair devices on trusted home Wi-Fi or start the Remote Tunnel for HTTPS.";
+    warnEl.classList.remove("hidden");
+  } else {
+    warnEl.classList.add("hidden");
+  }
 }
 
 async function refreshTunnelStatus() {
@@ -542,14 +553,18 @@ async function refreshTunnelStatus() {
 }
 
 $("btn-tunnel-toggle").addEventListener("click", async () => {
-  const snap = await api("/api/tunnel/status");
-  if (snap.status === "stopped" || snap.status === "error") {
-    await api("/api/tunnel/start", { method: "POST" });
-  } else {
-    await api("/api/tunnel/stop", { method: "POST" });
-    await loadPairQr();
+  try {
+    const snap = await api("/api/tunnel/status");
+    if (snap.status === "stopped" || snap.status === "error") {
+      await api("/api/tunnel/start", { method: "POST" });
+    } else {
+      await api("/api/tunnel/stop", { method: "POST" });
+      await loadPairQr();
+    }
+    await refreshTunnelStatus();
+  } catch (err) {
+    showToast(err.message);
   }
-  await refreshTunnelStatus();
 });
 
 $("btn-tunnel-copy").addEventListener("click", async () => {

@@ -42,8 +42,9 @@ class _FamDriveServer(uvicorn.Server):
 def main():
     parser = argparse.ArgumentParser(description="FamDrive personal cloud server")
     parser.add_argument("--remote", action="store_true", help="Start a Cloudflare Tunnel for HTTPS access anywhere")
-    parser.add_argument("--lan", action="store_true", help="Bind 0.0.0.0 so devices on trusted home Wi-Fi can reach LAN IP")
-    parser.add_argument("--host", default=None, help="Explicit bind address (overrides --lan / 127.0.0.1 default)")
+    parser.add_argument("--lan", action="store_true", help="Bind 0.0.0.0 so devices on trusted home Wi-Fi can reach LAN IP (default)")
+    parser.add_argument("--local-only", action="store_true", help="Bind 127.0.0.1 only (disables same-Wi-Fi LAN QR access)")
+    parser.add_argument("--host", default=None, help="Explicit bind address (overrides --local-only / default 0.0.0.0)")
     parser.add_argument("--port", type=int, default=int(os.environ.get("FAMDRIVE_PORT", "8080")))
     parser.add_argument(
         "--reset-password",
@@ -77,21 +78,22 @@ def main():
 
     if args.host:
         bind_host = args.host
-    elif not setup_done or args.remote:
+    elif args.local_only or args.remote:
         bind_host = "127.0.0.1"
-    elif args.lan:
-        bind_host = "0.0.0.0"
     else:
-        bind_host = "127.0.0.1"
+        bind_host = "0.0.0.0"
+
+    app.state.bind_host = bind_host
 
     print("=" * 56)
     print("  FamDrive — Your Laptop SSD, Your Private Cloud")
     print("=" * 56)
     print(f"  This PC : {local_url}")
-    if bind_host == "0.0.0.0":
-        print(f"  Wi-Fi   : {lan_url}  (cleartext HTTP — use only on trusted home Wi-Fi)")
+    if bind_host in ("0.0.0.0", "::"):
+        print(f"  Wi-Fi   : {lan_url}  (same-Wi-Fi QR; use only on trusted Wi-Fi)")
+        print("  Firewall: If phone can't connect on Wi-Fi, allow Python on Private networks or use --remote")
     else:
-        print(f"  Bind    : {bind_host}:{args.port} (local-only; pass --lan for home Wi-Fi or --remote for HTTPS)")
+        print(f"  Bind    : {bind_host}:{args.port} (local-only)")
 
     auto_tunnel = False
     if args.remote:
@@ -100,8 +102,8 @@ def main():
             print(f"      {local_url} before exposing FamDrive publicly.")
         else:
             auto_tunnel = True
-    elif bind_host == "0.0.0.0":
-        print("  Tip: pass --remote for encrypted HTTPS via Cloudflare Tunnel.")
+    elif bind_host in ("0.0.0.0", "::"):
+        print("  Tip: pass --remote for encrypted HTTPS via Cloudflare Tunnel anywhere.")
         print("  Scan from your phone on the same Wi-Fi:")
         print(make_qr_terminal(lan_url), end="")
 
