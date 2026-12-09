@@ -1,0 +1,160 @@
+"""Public download links, burn-after-reading links, and upload-only Drop Links."""
+from pathlib import Path
+import secrets
+import time
+from .auth import hash_secret, verify_secret
+from .db import Database
+from .files import resolve_safe_path, unique_path
+
+
+class ShareError(Exception):
+    """HTTP-mappable share access error."""
+
+    def __init__(self, status_code: int, message: str):
+        super().__init__(message)
+        self.status_code = status_code
+        self.message = message
+
+
+def create_share(
+    db: Database,
+    storage_dir: Path,
+    kind: str,
+    target_path: str,
+    label: str = "",
+    expires_hours: float | None = None,
+    passcode: str | None = None,
+    max_downloads: int | None = None,
+) -> dict:
+    if kind not in ("download", "drop"):
+        raise ValueError("Share kind must be 'download' or 'drop'")
+    resolved = resolve_safe_path(storage_dir, target_path)
+    if not resolved.exists():
+        raise FileNotFoundError("Target path not found")
+    if kind == "download" and not resolved.is_file():
+        raise ValueError("Download share target must be a file")
+    if kind == "drop" and not resolved.is_dir():
+        raise ValueError("Drop share target must be a folder")
+
+    share_id = secrets.token_urlsafe(10)
+    now = time.time()
+    expires_at = (now + float(expires_hours) * 3600.0) if expires_hours else None
+    passcode_hash = hash_secret(passcode) if passcode else None
+    if max_downloads is not None:
+        max_downloads = max(1, int(max_downloads))
+    clean_target = target_path.replace("\\", "/").strip("/")
+    clean_label = label.strip() or (resolved.name if clean_target else "Home Folder")
+
+    db.execute(
+        "INSERT INTO shares(id, kind, target_path, label, passcode_hash, max_downloads, download_count, created_at, expires_at) "
+        "VALUES(?, ?, ?, ?, ?, ?, 0, ?, ?)",
+        (share_id, kind, clean_target, clean_label, passcode_hash, max_downloads, now, expires_at),
+    )
+    return db.fetchone(
+        "SELECT id, kind, target_path, label, (passcode_hash IS NOT NULL) AS has_passcode, "
+        "max_downloads, download_count, created_at, expires_at FROM shares WHERE id = ?",
+        (share_id,),
+    )
+
+
+def list_shares(db: Database) -> list[dict]:
+    rows = db.fetchall(
+        "SELECT id, kind, target_path, label, (passcode_hash IS NOT NULL) AS has_passcode, "
+        "max_downloads, download_count, created_at, expires_at FROM shares ORDER BY created_at DESC"
+    )
+    now = time.time()
+    for row in rows:
+        row["expired"] = bool(row["expires_at"] and row["expires_at"] <= now)
+        row["exhausted"] = bool(row["max_downloads"] and row["download_count"] >= row["max_downloads"])
+    return rows
+
+
+def delete_share(db: Database, share_id: str) -> bool:
+    return db.execute("DELETE FROM shares WHERE id = ?", (share_id,)) > 0
+
+
+def get_public_share_meta(db: Database, storage_dir: Path, share_id: str) -> dict | None:
+    row = db.fetchone("SELECT * FROM shares WHERE id = ?", (share_id,))
+    if row is None:
+        return None
+    now = time.time()
+    expired = bool(row["expires_at"] and row["expires_at"] <= now)
+    exhausted = bool(row["max_downloads"] and row["download_count"] >= row["max_downloads"])
+    try:
+        target = resolve_safe_path(storage_dir, row["target_path"])
+        exists = target.exists()
+    except ValueError:
+        exists = False
+
+    status = "active"
+    if not exists:
+        status = "missing"
+    elif expired:
+        status = "expired"
+    elif exhausted:
+        status = "exhausted"
+
+    downloads_left = None
+    if row["max_downloads"] is not None:
+        downloads_left = max(0, row["max_downloads"] - row["download_count"])
+
+    return {
+        "id": row["id"],
+        "kind": row["kind"],
+        "label": row["label"],
+        "needs_passcode": row["passcode_hash"] is not None,
+        "status": status,
+        "downloads_left": downloads_left,
+        "expires_at": row["expires_at"],
+    }
+
+
+def _check_share_access(row: dict | None, passcode: str | None) -> dict:
+    if row is None:
+        raise ShareError(404, "Share link not found")
+    if row["expires_at"] and row["expires_at"] <= time.time():
+        raise ShareError(410, "This share link has expired")
+    if row["passcode_hash"] is not None:
+        if not passcode or not verify_secret(passcode, row["passcode_hash"]):
+            raise ShareError(401, "Incorrect or missing passcode")
+    return row
+
+
+def authorize_download(db: Database, storage_dir: Path, share_id: str, passcode: str | None = None) -> Path:
+    with db.lock:
+        cur = db.conn.execute("SELECT * FROM shares WHERE id = ?", (share_id,))
+        row = cur.fetchone()
+        row = dict(row) if row is not None else None
+        _check_share_access(row, passcode)
+        if row["kind"] != "download":
+            raise ShareError(400, "This link is an upload drop link, not a download")
+        if row["max_downloads"] is not None and row["download_count"] >= row["max_downloads"]:
+            raise ShareError(410, "Download limit reached (burn-after-reading)")
+        target = resolve_safe_path(storage_dir, row["target_path"])
+        if not target.exists() or not target.is_file():
+            raise ShareError(404, "Shared file no longer exists")
+        db.conn.execute("UPDATE shares SET download_count = download_count + 1 WHERE id = ?", (share_id,))
+        db.conn.commit()
+        return target
+
+
+def save_drop_upload(
+    db: Database,
+    storage_dir: Path,
+    share_id: str,
+    passcode: str | None,
+    filename: str,
+    raw_bytes: bytes,
+) -> dict:
+    row = db.fetchone("SELECT * FROM shares WHERE id = ?", (share_id,))
+    _check_share_access(row, passcode)
+    if row["kind"] != "drop":
+        raise ShareError(400, "This link is a download link, not a drop link")
+    target_dir = resolve_safe_path(storage_dir, row["target_path"])
+    if not target_dir.exists() or not target_dir.is_dir():
+        raise ShareError(404, "Drop folder no longer exists")
+
+    dst = unique_path(target_dir, filename)
+    dst.write_bytes(raw_bytes)
+    db.execute("UPDATE shares SET download_count = download_count + 1 WHERE id = ?", (share_id,))
+    return {"saved_as": dst.name, "size": len(raw_bytes)}

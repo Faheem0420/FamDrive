@@ -1,0 +1,709 @@
+/* FamDrive frontend — vanilla JS, zero build tools. */
+const state = {
+  currentPath: "",
+  activeTab: "files",
+  vaultInitialized: false,
+  vaultUnlocked: false,
+};
+
+const $ = (id) => document.getElementById(id);
+
+function esc(str) {
+  return String(str)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function fmtBytes(bytes) {
+  if (bytes < 1024) return `${bytes} B`;
+  const units = ["KB", "MB", "GB", "TB"];
+  let val = bytes / 1024;
+  let i = 0;
+  while (val >= 1024 && i < units.length - 1) {
+    val /= 1024;
+    i++;
+  }
+  return `${val.toFixed(1)} ${units[i]}`;
+}
+
+function showToast(msg) {
+  const el = $("toast");
+  el.textContent = msg;
+  el.classList.remove("hidden");
+  clearTimeout(showToast._timer);
+  showToast._timer = setTimeout(() => el.classList.add("hidden"), 2800);
+}
+
+async function api(url, opts = {}) {
+  const res = await fetch(url, opts);
+  if (res.status === 401 && !url.startsWith("/api/auth/") && !url.startsWith("/api/vault/")) {
+    await boot();
+    throw new Error("Session expired");
+  }
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    const err = new Error(data.detail || `Request failed (${res.status})`);
+    err.status = res.status;
+    throw err;
+  }
+  return res.json();
+}
+
+// --- Boot & Auth ---
+
+async function boot() {
+  const status = await api("/api/auth/status");
+  state.vaultInitialized = status.vault_initialized;
+  state.vaultUnlocked = status.vault_unlocked;
+
+  if (!status.authenticated) {
+    $("app-shell").classList.add("hidden");
+    $("auth-screen").classList.remove("hidden");
+    $("auth-error").classList.add("hidden");
+    $("setup-panel").classList.toggle("hidden", status.setup_complete);
+    $("login-panel").classList.toggle("hidden", !status.setup_complete);
+    return;
+  }
+
+  $("auth-screen").classList.add("hidden");
+  $("app-shell").classList.remove("hidden");
+
+  const hashTab = window.location.hash.replace("#", "");
+  const initialTab = ["files", "gallery", "drop", "shares", "vault"].includes(hashTab) ? hashTab : "files";
+  await refreshStorage();
+  switchTab(initialTab);
+}
+
+$("setup-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const pw = $("setup-pw").value;
+  const pw2 = $("setup-pw2").value;
+  if (pw !== pw2) {
+    $("auth-error").textContent = "Passwords do not match.";
+    $("auth-error").classList.remove("hidden");
+    return;
+  }
+  try {
+    await api("/api/auth/setup", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ password: pw }),
+    });
+    await boot();
+  } catch (err) {
+    $("auth-error").textContent = err.message;
+    $("auth-error").classList.remove("hidden");
+  }
+});
+
+$("login-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  try {
+    await api("/api/auth/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ password: $("login-pw").value }),
+    });
+    $("login-pw").value = "";
+    await boot();
+  } catch (err) {
+    $("auth-error").textContent = err.message;
+    $("auth-error").classList.remove("hidden");
+  }
+});
+
+$("logout-btn").addEventListener("click", async () => {
+  await api("/api/auth/logout", { method: "POST" });
+  await boot();
+});
+
+// --- Navigation ---
+
+function switchTab(tab) {
+  state.activeTab = tab;
+  document.querySelectorAll(".nav-btn").forEach((b) => {
+    b.classList.toggle("active", b.dataset.tab === tab);
+  });
+  document.querySelectorAll(".tab-panel").forEach((p) => {
+    p.classList.toggle("hidden", p.id !== `tab-${tab}`);
+  });
+  if (tab === "files") loadFiles(state.currentPath);
+  if (tab === "gallery") loadGallery();
+  if (tab === "drop") { loadPairQr(); refreshTunnelStatus(); }
+  if (tab === "shares") loadShares();
+  if (tab === "vault") loadVault();
+}
+
+document.querySelectorAll(".nav-btn").forEach((btn) => {
+  btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+});
+
+async function refreshStorage() {
+  const s = await api("/api/storage");
+  const total = Math.max(s.disk_total_bytes, 1);
+  const diskUsedPct = Math.min(100, Math.round(((total - s.disk_free_bytes) / total) * 100));
+  $("storage-label").textContent = `${fmtBytes(s.used_bytes)} in drive`;
+  $("storage-bar").style.width = `${diskUsedPct}%`;
+  $("storage-sub").textContent = `${fmtBytes(s.disk_free_bytes)} free on SSD`;
+}
+
+// --- Files & Resumable Uploads ---
+
+function renderBreadcrumbs(path) {
+  const parts = path ? path.split("/") : [];
+  const crumbs = [`<span class="crumb ${parts.length === 0 ? "current" : ""}" data-path="">Home</span>`];
+  let acc = "";
+  parts.forEach((p, idx) => {
+    acc = acc ? `${acc}/${p}` : p;
+    const isLast = idx === parts.length - 1;
+    crumbs.push(`<span>/</span><span class="crumb ${isLast ? "current" : ""}" data-path="${esc(acc)}">${esc(p)}</span>`);
+  });
+  $("breadcrumbs").innerHTML = crumbs.join(" ");
+  $("breadcrumbs").querySelectorAll(".crumb").forEach((el) => {
+    if (!el.classList.contains("current")) {
+      el.addEventListener("click", () => loadFiles(el.dataset.path));
+    }
+  });
+}
+
+async function loadFiles(path = "") {
+  state.currentPath = path;
+  renderBreadcrumbs(path);
+  const data = await api(`/api/files?path=${encodeURIComponent(path)}`);
+  renderFileList(data.items);
+}
+
+function renderFileList(items) {
+  const list = $("files-list");
+  const empty = $("files-empty");
+  list.innerHTML = "";
+  empty.classList.toggle("hidden", items.length > 0);
+
+  items.forEach((item) => {
+    const row = document.createElement("div");
+    row.className = "file-row";
+    const badge = item.is_dir ? "DIR" : item.kind.slice(0, 3).toUpperCase();
+    const meta = item.is_dir ? "Folder" : fmtBytes(item.size);
+    row.innerHTML = `
+      <div class="file-main">
+        <span class="file-icon ${item.is_dir ? "folder" : ""}">${esc(badge)}</span>
+        <div style="min-width:0;">
+          <div class="file-name">${esc(item.name)}</div>
+          <div class="muted tiny">${esc(meta)}</div>
+        </div>
+      </div>
+      <div class="file-actions">
+        ${item.is_dir ? `<button class="btn ghost small act-drop">Drop Link</button>` : `<button class="btn ghost small act-share">Share</button><a class="btn ghost small" href="/api/download?path=${encodeURIComponent(item.path)}" download>Download</a>`}
+        <button class="btn ghost small act-rename">Rename</button>
+        <button class="btn ghost small act-move">Move</button>
+        <button class="btn danger small act-del">Delete</button>
+      </div>
+    `;
+
+    row.querySelector(".file-main").addEventListener("click", () => {
+      if (item.is_dir) loadFiles(item.path);
+      else openPreview(item);
+    });
+    if (item.is_dir) {
+      row.querySelector(".act-drop").addEventListener("click", () => openShareModal("drop", item.path, item.name));
+    } else {
+      row.querySelector(".act-share").addEventListener("click", () => openShareModal("download", item.path, item.name));
+    }
+    row.querySelector(".act-rename").addEventListener("click", async () => {
+      const next = prompt("New name:", item.name);
+      if (!next || next === item.name) return;
+      try {
+        await api("/api/files/rename", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ path: item.path, new_name: next }),
+        });
+        loadFiles(state.currentPath);
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+    row.querySelector(".act-move").addEventListener("click", async () => {
+      const dst = prompt("Move to folder path (leave blank for Home):", "");
+      if (dst === null) return;
+      try {
+        await api("/api/files/move", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ src: item.path, dst_folder: dst.trim() }),
+        });
+        loadFiles(state.currentPath);
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+    row.querySelector(".act-del").addEventListener("click", async () => {
+      if (!confirm(`Delete "${item.name}"?`)) return;
+      try {
+        await api(`/api/files?path=${encodeURIComponent(item.path)}`, { method: "DELETE" });
+        await refreshStorage();
+        loadFiles(state.currentPath);
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+    list.appendChild(row);
+  });
+}
+
+let searchTimer = null;
+$("search-input").addEventListener("input", () => {
+  clearTimeout(searchTimer);
+  const q = $("search-input").value.trim();
+  searchTimer = setTimeout(async () => {
+    if (state.activeTab !== "files") switchTab("files");
+    if (!q) return loadFiles(state.currentPath);
+    const data = await api(`/api/search?q=${encodeURIComponent(q)}`);
+    $("breadcrumbs").innerHTML = `<span class="crumb current">Search: "${esc(q)}"</span>`;
+    renderFileList(data.items);
+  }, 220);
+});
+
+$("btn-new-folder").addEventListener("click", async () => {
+  const name = prompt("Folder name:");
+  if (!name) return;
+  try {
+    await api("/api/folders", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ parent: state.currentPath, name }),
+    });
+    loadFiles(state.currentPath);
+  } catch (err) {
+    showToast(err.message);
+  }
+});
+
+$("btn-folder-drop").addEventListener("click", () => {
+  openShareModal("drop", state.currentPath, state.currentPath || "Home Folder");
+});
+
+async function uploadChunkWithRetry(uploadId, index, blob, attempts = 3) {
+  for (let i = 0; i < attempts; i++) {
+    const res = await fetch(`/api/upload/chunk/${uploadId}/${index}`, {
+      method: "PUT",
+      body: blob,
+    });
+    if (res.ok) return;
+    await new Promise((r) => setTimeout(r, 400 * (i + 1)));
+  }
+  throw new Error(`Chunk ${index} failed after ${attempts} attempts`);
+}
+
+async function uploadFilesChunked(fileList, folder = state.currentPath) {
+  const files = Array.from(fileList || []);
+  if (!files.length) return;
+  const banner = $("upload-banner");
+  banner.classList.remove("hidden");
+
+  try {
+    for (let fIdx = 0; fIdx < files.length; fIdx++) {
+      const file = files[fIdx];
+      const init = await api("/api/upload/init", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ folder, filename: file.name, total_size: file.size }),
+      });
+      const doneSet = new Set(init.uploaded_chunks || []);
+      const totalChunks = init.total_chunks;
+
+      for (let idx = 0; idx < totalChunks; idx++) {
+        if (!doneSet.has(idx)) {
+          const start = idx * init.chunk_size;
+          const end = Math.min(file.size, start + init.chunk_size);
+          await uploadChunkWithRetry(init.upload_id, idx, file.slice(start, end));
+        }
+        const pct = totalChunks ? Math.round(((idx + 1) / totalChunks) * 100) : 100;
+        $("upload-status-text").textContent = `Uploading ${file.name} (${fIdx + 1}/${files.length})`;
+        $("upload-pct").textContent = `${pct}%`;
+        $("upload-bar").style.width = `${pct}%`;
+      }
+      await api(`/api/upload/complete/${init.upload_id}`, { method: "POST" });
+    }
+    showToast(`Uploaded ${files.length} file(s)!`);
+    await refreshStorage();
+    if (state.activeTab === "files") loadFiles(state.currentPath);
+    if (state.activeTab === "gallery") loadGallery();
+  } catch (err) {
+    showToast(err.message);
+  } finally {
+    setTimeout(() => banner.classList.add("hidden"), 900);
+  }
+}
+
+$("btn-upload").addEventListener("click", () => $("file-input").click());
+$("file-input").addEventListener("change", (e) => {
+  uploadFilesChunked(e.target.files, state.currentPath);
+  e.target.value = "";
+});
+
+const dropZone = $("drop-zone");
+dropZone.addEventListener("dragover", (e) => {
+  e.preventDefault();
+  dropZone.classList.add("dragover");
+});
+dropZone.addEventListener("dragleave", () => dropZone.classList.remove("dragover"));
+dropZone.addEventListener("drop", (e) => {
+  e.preventDefault();
+  dropZone.classList.remove("dragover");
+  uploadFilesChunked(e.dataTransfer.files, state.currentPath);
+});
+
+// --- Preview Modal ---
+
+async function openPreview(item) {
+  $("preview-title").textContent = item.name;
+  $("preview-download").href = `/api/download?path=${encodeURIComponent(item.path)}`;
+  const body = $("preview-body");
+  body.innerHTML = "";
+  const url = `/api/file?path=${encodeURIComponent(item.path)}`;
+
+  if (item.kind === "image") {
+    body.innerHTML = `<img src="${url}" alt="${esc(item.name)}">`;
+  } else if (item.kind === "video") {
+    body.innerHTML = `<video src="${url}" controls autoplay playsinline></video>`;
+  } else if (item.kind === "audio") {
+    body.innerHTML = `<audio src="${url}" controls style="width:100%"></audio>`;
+  } else if (item.kind === "pdf") {
+    body.innerHTML = `<iframe src="${url}"></iframe>`;
+  } else if (item.kind === "text" && item.size < 512 * 1024) {
+    const txt = await fetch(url).then((r) => r.text());
+    const pre = document.createElement("pre");
+    pre.textContent = txt;
+    body.appendChild(pre);
+  } else {
+    body.innerHTML = `<p class="muted">Preview not available for this file type. Click Download above.</p>`;
+  }
+  $("preview-modal").classList.remove("hidden");
+}
+
+$("preview-close").addEventListener("click", () => {
+  $("preview-body").innerHTML = "";
+  $("preview-modal").classList.add("hidden");
+});
+
+// --- Gallery ---
+
+async function loadGallery() {
+  const data = await api("/api/gallery");
+  const grid = $("gallery-grid");
+  const empty = $("gallery-empty");
+  grid.innerHTML = "";
+  empty.classList.toggle("hidden", data.items.length > 0);
+  data.items.forEach((item) => {
+    const tile = document.createElement("div");
+    tile.className = "gallery-tile";
+    if (item.kind === "image") {
+      tile.innerHTML = `<img loading="lazy" src="/api/thumb?path=${encodeURIComponent(item.path)}" alt="${esc(item.name)}">`;
+    } else {
+      tile.innerHTML = `<div class="video-badge">VIDEO<br>${esc(item.name.slice(0, 18))}</div>`;
+    }
+    tile.addEventListener("click", () => openPreview(item));
+    grid.appendChild(tile);
+  });
+}
+
+$("btn-gallery-upload").addEventListener("click", () => $("quick-drop-input").click());
+
+// --- Phone Drop, QR & Cloudflare Tunnel ---
+
+let tunnelPollTimer = null;
+let lastTunnelStatus = "stopped";
+
+async function loadPairQr() {
+  const data = await api("/api/auth/pair-token", { method: "POST" });
+  $("qr-container").innerHTML = data.qr_svg;
+  const activeBase = data.url.replace(/\/pair\/[^/]+$/, "");
+  $("lan-url-text").textContent = activeBase;
+}
+
+async function refreshTunnelStatus() {
+  const snap = await api("/api/tunnel/status");
+  const pill = $("tunnel-pill");
+  const btn = $("btn-tunnel-toggle");
+  const urlBox = $("tunnel-url-box");
+  const errEl = $("tunnel-error");
+
+  errEl.classList.toggle("hidden", !snap.error);
+  errEl.textContent = snap.error || "";
+
+  if (snap.status === "running") {
+    pill.textContent = "Live Over HTTPS";
+    pill.className = "pill green";
+    btn.textContent = "Stop Tunnel";
+    btn.className = "btn danger";
+    btn.disabled = false;
+    urlBox.classList.remove("hidden");
+    $("tunnel-url-input").value = snap.public_url || "";
+    $("tunnel-open-link").href = snap.public_url || "#";
+  } else if (snap.status === "downloading" || snap.status === "starting") {
+    pill.textContent = snap.status === "downloading" ? "Downloading cloudflared..." : "Starting Bridge...";
+    pill.className = "pill";
+    btn.textContent = "Stop";
+    btn.className = "btn secondary";
+    btn.disabled = false;
+    urlBox.classList.add("hidden");
+  } else if (snap.status === "error") {
+    pill.textContent = "Error";
+    pill.className = "pill";
+    btn.textContent = "Retry Remote Tunnel";
+    btn.className = "btn primary";
+    btn.disabled = false;
+    urlBox.classList.add("hidden");
+  } else {
+    pill.textContent = "Local Wi-Fi Only";
+    pill.className = "pill";
+    btn.textContent = "Start Remote Tunnel";
+    btn.className = "btn primary";
+    btn.disabled = false;
+    urlBox.classList.add("hidden");
+  }
+
+  if (snap.status === "running" && lastTunnelStatus !== "running") {
+    await loadPairQr();
+  }
+  lastTunnelStatus = snap.status;
+
+  clearTimeout(tunnelPollTimer);
+  if (snap.status === "downloading" || snap.status === "starting") {
+    tunnelPollTimer = setTimeout(refreshTunnelStatus, 1000);
+  }
+}
+
+$("btn-tunnel-toggle").addEventListener("click", async () => {
+  const snap = await api("/api/tunnel/status");
+  if (snap.status === "stopped" || snap.status === "error") {
+    await api("/api/tunnel/start", { method: "POST" });
+  } else {
+    await api("/api/tunnel/stop", { method: "POST" });
+    await loadPairQr();
+  }
+  await refreshTunnelStatus();
+});
+
+$("btn-tunnel-copy").addEventListener("click", async () => {
+  await navigator.clipboard.writeText($("tunnel-url-input").value).catch(() => {});
+  showToast("HTTPS tunnel link copied!");
+});
+
+$("btn-refresh-qr").addEventListener("click", loadPairQr);
+$("btn-quick-drop").addEventListener("click", () => $("quick-drop-input").click());
+$("quick-drop-input").addEventListener("change", (e) => {
+  uploadFilesChunked(e.target.files, state.currentPath);
+  e.target.value = "";
+});
+
+// --- Share Links ---
+
+function openShareModal(kind, targetPath, label) {
+  $("share-kind").value = kind;
+  $("share-target").value = targetPath;
+  $("share-label").value = label || "";
+  $("share-passcode").value = "";
+  $("share-hours").value = "";
+  $("share-burn").checked = false;
+  $("burn-row").classList.toggle("hidden", kind !== "download");
+  $("share-modal-title").textContent = kind === "drop" ? "Create Upload Drop Link" : "Create Download Share Link";
+  $("share-created-box").classList.add("hidden");
+  $("share-modal").classList.remove("hidden");
+}
+
+$("share-modal-close").addEventListener("click", () => $("share-modal").classList.add("hidden"));
+$("btn-new-drop-link").addEventListener("click", () => openShareModal("drop", state.currentPath, state.currentPath || "Home Drop"));
+
+$("share-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const kind = $("share-kind").value;
+  const hrs = $("share-hours").value ? Number($("share-hours").value) : null;
+  const burn = kind === "download" && $("share-burn").checked;
+  const payload = {
+    kind,
+    target_path: $("share-target").value,
+    label: $("share-label").value,
+    passcode: $("share-passcode").value || null,
+    expires_hours: hrs,
+    max_downloads: burn ? 1 : null,
+  };
+  const created = await api("/api/shares", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  $("share-created-url").value = created.url;
+  $("share-created-qr").innerHTML = created.qr_svg;
+  $("share-created-box").classList.remove("hidden");
+  loadShares();
+});
+
+$("share-copy-btn").addEventListener("click", async () => {
+  await navigator.clipboard.writeText($("share-created-url").value).catch(() => {});
+  showToast("Link copied!");
+});
+
+async function loadShares() {
+  const data = await api("/api/shares");
+  const list = $("shares-list");
+  const empty = $("shares-empty");
+  list.innerHTML = "";
+  empty.classList.toggle("hidden", data.shares.length > 0);
+  data.shares.forEach((s) => {
+    const row = document.createElement("div");
+    row.className = "file-row";
+    const status = s.expired ? "Expired" : s.exhausted ? "Burned" : "Active";
+    const badge = s.kind === "drop" ? "Upload Drop" : (s.max_downloads === 1 ? "Burn-After-Read" : "Download");
+    row.innerHTML = `
+      <div>
+        <div class="row-gap">
+          <span class="pill">${esc(badge)}</span>
+          <strong>${esc(s.label)}</strong>
+          <span class="muted tiny">${esc(status)} • hits: ${s.download_count}${s.max_downloads ? "/" + s.max_downloads : ""}</span>
+        </div>
+        <div class="muted tiny">Target: /${esc(s.target_path)} ${s.has_passcode ? "• Passcode protected" : ""}</div>
+      </div>
+      <div class="row-gap">
+        <button class="btn secondary small act-copy">Copy Link</button>
+        <button class="btn danger small act-revoke">Revoke</button>
+      </div>
+    `;
+    row.querySelector(".act-copy").addEventListener("click", async () => {
+      const full = s.url || `${window.location.origin}/s/${s.id}`;
+      await navigator.clipboard.writeText(full).catch(() => {});
+      showToast("Link copied!");
+    });
+    row.querySelector(".act-revoke").addEventListener("click", async () => {
+      await api(`/api/shares/${s.id}`, { method: "DELETE" });
+      loadShares();
+    });
+    list.appendChild(row);
+  });
+}
+
+// --- Locked Vault ---
+
+async function loadVault() {
+  const st = await api("/api/vault/status");
+  state.vaultInitialized = st.initialized;
+  state.vaultUnlocked = st.unlocked;
+
+  $("vault-setup-card").classList.toggle("hidden", st.initialized);
+  $("vault-recovery-card").classList.add("hidden");
+  $("vault-locked-card").classList.toggle("hidden", !st.initialized || st.unlocked);
+  $("vault-open-panel").classList.toggle("hidden", !st.unlocked);
+
+  if (st.unlocked) {
+    const data = await api("/api/vault/items");
+    renderVaultItems(data.items);
+  }
+}
+
+function renderVaultItems(items) {
+  const list = $("vault-list");
+  const empty = $("vault-empty");
+  list.innerHTML = "";
+  empty.classList.toggle("hidden", items.length > 0);
+  items.forEach((item) => {
+    const row = document.createElement("div");
+    row.className = "file-row";
+    row.innerHTML = `
+      <div class="file-main">
+        <span class="file-icon">AES</span>
+        <div>
+          <div class="file-name">${esc(item.name)}</div>
+          <div class="muted tiny">${fmtBytes(item.size)} • Encrypted on disk</div>
+        </div>
+      </div>
+      <div class="file-actions">
+        <a class="btn secondary small" href="/api/vault/download/${item.id}">Decrypt &amp; Download</a>
+        <button class="btn danger small act-vdel">Delete</button>
+      </div>
+    `;
+    row.querySelector(".act-vdel").addEventListener("click", async () => {
+      if (!confirm(`Permanently delete encrypted "${item.name}"?`)) return;
+      await api(`/api/vault/items/${item.id}`, { method: "DELETE" });
+      loadVault();
+    });
+    list.appendChild(row);
+  });
+}
+
+$("vault-setup-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const pw = $("vault-setup-pw").value;
+  if (pw !== $("vault-setup-pw2").value) return showToast("Vault passphrases do not match");
+  try {
+    const out = await api("/api/vault/setup", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ passphrase: pw }),
+    });
+    $("vault-setup-card").classList.add("hidden");
+    $("recovery-key-text").textContent = out.recovery_key;
+    $("recovery-qr-box").innerHTML = out.recovery_qr_svg;
+    $("vault-recovery-card").classList.remove("hidden");
+  } catch (err) {
+    showToast(err.message);
+  }
+});
+
+$("btn-print-recovery").addEventListener("click", () => window.print());
+$("btn-recovery-done").addEventListener("click", loadVault);
+
+$("vault-unlock-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  try {
+    await api("/api/vault/unlock", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ passphrase: $("vault-unlock-pw").value }),
+    });
+    $("vault-unlock-pw").value = "";
+    loadVault();
+  } catch (err) {
+    showToast(err.message);
+  }
+});
+
+$("vault-recover-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  try {
+    await api("/api/vault/recover", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        recovery_key: $("vault-recover-key").value,
+        new_passphrase: $("vault-recover-newpw").value,
+      }),
+    });
+    showToast("Vault passphrase reset & unlocked!");
+    loadVault();
+  } catch (err) {
+    showToast(err.message);
+  }
+});
+
+$("btn-vault-lock").addEventListener("click", async () => {
+  await api("/api/vault/lock", { method: "POST" });
+  loadVault();
+});
+
+$("btn-vault-upload").addEventListener("click", () => $("vault-file-input").click());
+$("vault-file-input").addEventListener("change", async (e) => {
+  const files = Array.from(e.target.files || []);
+  for (const file of files) {
+    const fd = new FormData();
+    fd.append("file", file);
+    await api("/api/vault/upload", { method: "POST", body: fd });
+  }
+  e.target.value = "";
+  showToast(`Encrypted ${files.length} file(s) into Vault`);
+  loadVault();
+});
+
+boot();

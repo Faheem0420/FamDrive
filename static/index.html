@@ -1,0 +1,304 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>FamDrive — Personal Cloud</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <!-- Auth Overlay (Setup or Login) -->
+  <div id="auth-screen" class="auth-screen hidden">
+    <div class="auth-card">
+      <div class="brand-row">
+        <span class="brand-badge">FD</span>
+        <div>
+          <h1>FamDrive</h1>
+          <p class="muted">Your laptop SSD, your private cloud</p>
+        </div>
+      </div>
+      <div id="setup-panel" class="hidden">
+        <h2>Create your drive password</h2>
+        <p class="muted small">First-time setup. Stored locally with scrypt hashing — no cloud account needed.</p>
+        <form id="setup-form" class="stack">
+          <input type="password" id="setup-pw" placeholder="Choose a password (min 6 chars)" minlength="6" required>
+          <input type="password" id="setup-pw2" placeholder="Confirm password" minlength="6" required>
+          <button type="submit" class="btn primary">Start FamDrive</button>
+        </form>
+      </div>
+      <div id="login-panel" class="hidden">
+        <h2>Welcome back</h2>
+        <p class="muted small">Enter your FamDrive password to access your files.</p>
+        <form id="login-form" class="stack">
+          <input type="password" id="login-pw" placeholder="Password" required>
+          <button type="submit" class="btn primary">Unlock Drive</button>
+        </form>
+      </div>
+      <p id="auth-error" class="error-text hidden"></p>
+    </div>
+  </div>
+
+  <!-- Main App Shell -->
+  <div id="app-shell" class="app-shell hidden">
+    <aside class="sidebar">
+      <div class="brand-row">
+        <span class="brand-badge">FD</span>
+        <div>
+          <strong>FamDrive</strong>
+          <div class="muted tiny">Local Personal Cloud</div>
+        </div>
+      </div>
+
+      <nav class="nav-list">
+        <button class="nav-btn active" data-tab="files">Files</button>
+        <button class="nav-btn" data-tab="gallery">Gallery</button>
+        <button class="nav-btn" data-tab="drop">Phone &amp; Remote</button>
+        <button class="nav-btn" data-tab="shares">Share Links</button>
+        <button class="nav-btn" data-tab="vault">Locked Vault</button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="storage-box">
+          <div class="row-between tiny">
+            <span>SSD Storage</span>
+            <span id="storage-label">...</span>
+          </div>
+          <div class="progress-track">
+            <div id="storage-bar" class="progress-fill" style="width: 0%"></div>
+          </div>
+          <div id="storage-sub" class="muted tiny"></div>
+        </div>
+        <button id="logout-btn" class="btn ghost full">Log out</button>
+      </div>
+    </aside>
+
+    <main class="main-area">
+      <!-- Top Bar -->
+      <header class="topbar">
+        <div class="topbar-left">
+          <span class="mobile-brand">FamDrive</span>
+          <input id="search-input" type="search" class="search-box" placeholder="Search files and folders...">
+        </div>
+        <div class="topbar-actions">
+          <button id="btn-new-folder" class="btn secondary">+ Folder</button>
+          <button id="btn-upload" class="btn primary">Upload</button>
+          <input id="file-input" type="file" multiple class="hidden">
+        </div>
+      </header>
+
+      <!-- Upload Progress Toast -->
+      <div id="upload-banner" class="upload-banner hidden">
+        <div class="row-between">
+          <strong id="upload-status-text">Uploading...</strong>
+          <span id="upload-pct" class="muted small">0%</span>
+        </div>
+        <div class="progress-track">
+          <div id="upload-bar" class="progress-fill" style="width: 0%"></div>
+        </div>
+      </div>
+
+      <!-- TAB: Files -->
+      <section id="tab-files" class="tab-panel">
+        <div class="panel-head">
+          <div id="breadcrumbs" class="breadcrumbs"></div>
+          <button id="btn-folder-drop" class="btn ghost small">Create Drop Link for This Folder</button>
+        </div>
+        <div id="drop-zone" class="drop-zone">
+          <div id="files-list" class="files-grid"></div>
+          <div id="files-empty" class="empty-state hidden">
+            <h3>This folder is empty</h3>
+            <p class="muted">Drag &amp; drop files here, click Upload, or scan the QR code in Phone Drop.</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB: Gallery -->
+      <section id="tab-gallery" class="tab-panel hidden">
+        <div class="panel-head">
+          <h2>Photos &amp; Videos</h2>
+          <button id="btn-gallery-upload" class="btn primary small">+ Upload Photos</button>
+        </div>
+        <div id="gallery-grid" class="gallery-grid"></div>
+        <div id="gallery-empty" class="empty-state hidden">
+          <h3>No photos or videos yet</h3>
+          <p class="muted">Upload from your phone via Phone Drop or drag images/videos into Files.</p>
+        </div>
+      </section>
+
+      <!-- TAB: Phone Drop & Remote Tunnel -->
+      <section id="tab-drop" class="tab-panel hidden">
+        <div class="two-col">
+          <div class="card">
+            <div class="row-between">
+              <h2>Pair Your Phone</h2>
+              <button id="btn-refresh-qr" class="btn secondary small">New QR</button>
+            </div>
+            <p class="muted small">Scan this single-use QR code to sign in on your phone instantly (no app install needed). Automatically switches to HTTPS when Remote Tunnel is active.</p>
+            <div id="qr-container" class="qr-box">Loading QR...</div>
+            <div class="row-between small muted" style="margin-top: 0.75rem;">
+              <span>Active Address:</span>
+              <code id="lan-url-text">...</code>
+            </div>
+          </div>
+
+          <div class="card stack">
+            <div class="row-between">
+              <h2>Remote Access (Cloudflare Tunnel)</h2>
+              <span id="tunnel-pill" class="pill">Local Wi-Fi Only</span>
+            </div>
+            <p class="muted small">Open an encrypted bridge so your phone can reach this laptop's SSD from 5G or university Wi-Fi. Uses official <code>cloudflared</code> (auto-downloaded on first click, zero Cloudflare account needed).</p>
+            <div class="row-gap">
+              <button id="btn-tunnel-toggle" class="btn primary">Start Remote Tunnel</button>
+            </div>
+            <div id="tunnel-url-box" class="hidden stack">
+              <div class="row-gap">
+                <input type="text" id="tunnel-url-input" readonly>
+                <button id="btn-tunnel-copy" class="btn secondary small" type="button">Copy</button>
+                <a id="tunnel-open-link" class="btn ghost small" target="_blank" rel="noopener">Open</a>
+              </div>
+              <p class="muted tiny">All 2 MB chunked uploads automatically stay well below Cloudflare's 100 MB per-request limit.</p>
+            </div>
+            <p id="tunnel-error" class="error-text hidden"></p>
+
+            <hr class="divider">
+            <h3>Quick Phone Drop</h3>
+            <p class="muted small">Select photos or videos right from your phone's camera roll (resumable 2 MB chunks).</p>
+            <button id="btn-quick-drop" class="btn secondary big-drop">Choose Photos / Videos to Upload</button>
+            <input id="quick-drop-input" type="file" multiple accept="image/*,video/*,*/*" class="hidden">
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB: Share Links -->
+      <section id="tab-shares" class="tab-panel hidden">
+        <div class="panel-head">
+          <h2>Share &amp; Drop Links</h2>
+          <button id="btn-new-drop-link" class="btn primary small">+ New Upload Drop Link</button>
+        </div>
+        <p class="muted small">Create normal download links, <strong>Burn-After-Reading</strong> 1-time download links, or <strong>Upload Drop Links</strong> where friends can send files straight into a folder without seeing your drive.</p>
+        <div id="shares-list" class="stack" style="margin-top: 1rem;"></div>
+        <div id="shares-empty" class="empty-state hidden">
+          <h3>No active links</h3>
+          <p class="muted">Click "Share" on any file or "+ New Upload Drop Link" above.</p>
+        </div>
+      </section>
+
+      <!-- TAB: Locked Vault -->
+      <section id="tab-vault" class="tab-panel hidden">
+        <div id="vault-setup-card" class="card narrow hidden">
+          <h2>Set Up Locked Vault</h2>
+          <p class="muted small">Files inside your Vault are encrypted with <strong>AES-256-GCM</strong> on disk and unreadable even in Windows Explorer. You will receive a one-time Emergency Recovery Key.</p>
+          <form id="vault-setup-form" class="stack">
+            <input type="password" id="vault-setup-pw" placeholder="Vault passphrase (min 6 chars)" minlength="6" required>
+            <input type="password" id="vault-setup-pw2" placeholder="Confirm vault passphrase" minlength="6" required>
+            <button type="submit" class="btn primary">Create Encrypted Vault</button>
+          </form>
+        </div>
+
+        <div id="vault-recovery-card" class="card narrow hidden">
+          <h2>Save Your Emergency Recovery Key</h2>
+          <p class="muted small">Shown <strong>only once</strong>. If you forget your vault passphrase, this key is the only way to recover your encrypted files.</p>
+          <div class="recovery-print-box" id="recovery-print-area">
+            <div class="recovery-code" id="recovery-key-text"></div>
+            <div id="recovery-qr-box" class="qr-box small-qr"></div>
+          </div>
+          <div class="row-gap">
+            <button id="btn-print-recovery" class="btn secondary">Print Recovery Card</button>
+            <button id="btn-recovery-done" class="btn primary">I Saved It — Open Vault</button>
+          </div>
+        </div>
+
+        <div id="vault-locked-card" class="card narrow hidden">
+          <h2>Vault Is Locked</h2>
+          <p class="muted small">Auto-locks after 15 minutes of inactivity. Enter your vault passphrase to decrypt filenames and access items.</p>
+          <form id="vault-unlock-form" class="stack">
+            <input type="password" id="vault-unlock-pw" placeholder="Vault passphrase" required>
+            <button type="submit" class="btn primary">Unlock Vault</button>
+          </form>
+          <details style="margin-top: 1rem;">
+            <summary class="muted small link-like">Forgot passphrase? Recover with Emergency Key</summary>
+            <form id="vault-recover-form" class="stack" style="margin-top: 0.75rem;">
+              <input type="text" id="vault-recover-key" placeholder="XXXX-XXXX-..." required>
+              <input type="password" id="vault-recover-newpw" placeholder="New vault passphrase (min 6 chars)" minlength="6" required>
+              <button type="submit" class="btn secondary">Reset Passphrase &amp; Unlock</button>
+            </form>
+          </details>
+        </div>
+
+        <div id="vault-open-panel" class="hidden">
+          <div class="panel-head">
+            <div class="row-gap">
+              <h2>Locked Vault</h2>
+              <span class="pill green">AES-256-GCM Encrypted</span>
+            </div>
+            <div class="row-gap">
+              <button id="btn-vault-upload" class="btn primary small">+ Encrypt &amp; Upload</button>
+              <button id="btn-vault-lock" class="btn secondary small">Lock Now</button>
+              <input id="vault-file-input" type="file" multiple class="hidden">
+            </div>
+          </div>
+          <div id="vault-list" class="files-grid"></div>
+          <div id="vault-empty" class="empty-state hidden">
+            <h3>Your Locked Vault is empty</h3>
+            <p class="muted">Store passports, tax PDFs, or sensitive backups here.</p>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- Mobile Bottom Bar -->
+    <nav class="mobile-nav">
+      <button class="nav-btn active" data-tab="files">Files</button>
+      <button class="nav-btn" data-tab="gallery">Gallery</button>
+      <button class="nav-btn" data-tab="drop">Remote</button>
+      <button class="nav-btn" data-tab="shares">Shares</button>
+      <button class="nav-btn" data-tab="vault">Vault</button>
+    </nav>
+  </div>
+
+  <!-- Preview / Lightbox Modal -->
+  <div id="preview-modal" class="modal hidden">
+    <div class="modal-card wide">
+      <div class="row-between modal-head">
+        <strong id="preview-title">Preview</strong>
+        <div class="row-gap">
+          <a id="preview-download" class="btn secondary small" download>Download</a>
+          <button id="preview-close" class="btn ghost small">Close</button>
+        </div>
+      </div>
+      <div id="preview-body" class="preview-body"></div>
+    </div>
+  </div>
+
+  <!-- Create Share Modal -->
+  <div id="share-modal" class="modal hidden">
+    <div class="modal-card">
+      <div class="row-between modal-head">
+        <strong id="share-modal-title">Create Share Link</strong>
+        <button id="share-modal-close" class="btn ghost small">Close</button>
+      </div>
+      <form id="share-form" class="stack">
+        <input type="hidden" id="share-kind">
+        <input type="hidden" id="share-target">
+        <label class="small">Label <input type="text" id="share-label" placeholder="e.g. Trip Photos"></label>
+        <label class="small">Passcode (optional) <input type="text" id="share-passcode" placeholder="Leave blank for open link"></label>
+        <label class="small">Expires in hours (optional) <input type="number" id="share-hours" min="1" placeholder="e.g. 24"></label>
+        <label id="burn-row" class="checkbox-row small">
+          <input type="checkbox" id="share-burn"> Burn after reading (delete access after 1 download)
+        </label>
+        <button type="submit" class="btn primary">Create Link</button>
+      </form>
+      <div id="share-created-box" class="hidden stack" style="margin-top: 1rem;">
+        <div class="row-gap">
+          <input type="text" id="share-created-url" readonly>
+          <button id="share-copy-btn" class="btn secondary small" type="button">Copy</button>
+        </div>
+        <div id="share-created-qr" class="qr-box small-qr"></div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>
