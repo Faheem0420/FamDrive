@@ -1,17 +1,48 @@
-"""One-command launcher for FamDrive (with optional built-in Cloudflare Tunnel)."""
+"""One-command launcher for FamDrive (safe bind defaults, post-bind tunnel start, --remote guard)."""
 import argparse
 import os
 from pathlib import Path
+import threading
 import uvicorn
 
+from app import auth
 from app.config import detect_lan_ip
 from app.main import create_app
 from app.qr import make_qr_terminal
 
 
+class _FamDriveServer(uvicorn.Server):
+    """Starts Cloudflare Tunnel only AFTER Uvicorn successfully binds the local port."""
+
+    def __init__(self, config: uvicorn.Config, app, auto_tunnel: bool, lan_url: str):
+        super().__init__(config)
+        self._fam_app = app
+        self._auto_tunnel = auto_tunnel
+        self._lan_url = lan_url
+
+    async def startup(self, sockets=None):
+        await super().startup(sockets=sockets)
+        if self.started and self._auto_tunnel:
+            def _launch_tunnel():
+                print("  Starting Cloudflare Tunnel (downloads pinned cloudflared on first run)...")
+                self._fam_app.state.tunnel.start()
+                public_url = self._fam_app.state.tunnel.wait_until_ready(timeout_s=45.0)
+                if public_url:
+                    print(f"  Remote  : {public_url}")
+                    print("  Scan from your phone anywhere (cellular / uni Wi-Fi):")
+                    print(make_qr_terminal(public_url), end="")
+                else:
+                    snap = self._fam_app.state.tunnel.snapshot()
+                    print(f"  Remote  : failed ({snap.get('error') or 'timed out'}) — local server still running")
+
+            threading.Thread(target=_launch_tunnel, daemon=True).start()
+
+
 def main():
     parser = argparse.ArgumentParser(description="FamDrive personal cloud server")
-    parser.add_argument("--remote", action="store_true", help="Start a Cloudflare Tunnel for access anywhere")
+    parser.add_argument("--remote", action="store_true", help="Start a Cloudflare Tunnel for HTTPS access anywhere")
+    parser.add_argument("--lan", action="store_true", help="Bind 0.0.0.0 so devices on trusted home Wi-Fi can reach LAN IP")
+    parser.add_argument("--host", default=None, help="Explicit bind address (overrides --lan / 127.0.0.1 default)")
     parser.add_argument("--port", type=int, default=int(os.environ.get("FAMDRIVE_PORT", "8080")))
     args = parser.parse_args()
 
@@ -21,32 +52,45 @@ def main():
     lan_url = f"http://{lan_ip}:{args.port}"
 
     app = create_app(Path(__file__).resolve().parent)
+    setup_done = auth.is_setup_complete(app.state.db)
+
+    if args.host:
+        bind_host = args.host
+    elif not setup_done or args.remote:
+        bind_host = "127.0.0.1"
+    elif args.lan:
+        bind_host = "0.0.0.0"
+    else:
+        bind_host = "127.0.0.1"
 
     print("=" * 56)
     print("  FamDrive — Your Laptop SSD, Your Private Cloud")
     print("=" * 56)
     print(f"  This PC : {local_url}")
-    print(f"  Wi-Fi   : {lan_url}")
-
-    if args.remote:
-        print("  Starting Cloudflare Tunnel (downloads cloudflared on first run)...")
-        app.state.tunnel.start()
-        public_url = app.state.tunnel.wait_until_ready(timeout_s=45.0)
-        if public_url:
-            print(f"  Remote  : {public_url}")
-            print("  Scan from your phone anywhere (cellular / uni Wi-Fi):")
-            print(make_qr_terminal(public_url), end="")
-        else:
-            snap = app.state.tunnel.snapshot()
-            print(f"  Remote  : failed ({snap.get('error') or 'timed out'}) — local Wi-Fi still running")
-            print(make_qr_terminal(lan_url), end="")
+    if bind_host == "0.0.0.0":
+        print(f"  Wi-Fi   : {lan_url}  (cleartext HTTP — use only on trusted home Wi-Fi)")
     else:
-        print("  Tip: run `python run.py --remote` or click Start Remote Tunnel in UI")
+        print(f"  Bind    : {bind_host}:{args.port} (local-only; pass --lan for home Wi-Fi or --remote for HTTPS)")
+
+    auto_tunnel = False
+    if args.remote:
+        if not setup_done:
+            print("  [!] Remote tunnel paused: set your drive password first at")
+            print(f"      {local_url} before exposing FamDrive publicly.")
+        else:
+            auto_tunnel = True
+    elif bind_host == "0.0.0.0":
+        print("  Tip: pass --remote for encrypted HTTPS via Cloudflare Tunnel.")
         print("  Scan from your phone on the same Wi-Fi:")
         print(make_qr_terminal(lan_url), end="")
 
     print("=" * 56)
-    uvicorn.run(app, host="0.0.0.0", port=args.port, log_level="warning")
+    config = uvicorn.Config(app, host=bind_host, port=args.port, log_level="warning")
+    server = _FamDriveServer(config, app, auto_tunnel=auto_tunnel, lan_url=lan_url)
+    try:
+        server.run()
+    finally:
+        app.state.tunnel.stop()
 
 
 if __name__ == "__main__":

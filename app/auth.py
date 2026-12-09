@@ -1,32 +1,59 @@
-"""Password hashing, session management, and single-use QR phone pairing."""
+"""Password hashing, hashed session/pairing tokens, bounded KDF semaphore, and atomic RateLimiter."""
+from collections import OrderedDict, deque
 import hashlib
 import hmac
+import ipaddress
 import secrets
+import threading
 import time
 from .db import Database
 
-SCRYPT_N = 2**14
+SCRYPT_N = 2**15
 SCRYPT_R = 8
 SCRYPT_P = 1
+SCRYPT_MAXMEM = 64 * 1024 * 1024
+SCRYPT_SEM = threading.Semaphore(4)
+
+
+def normalize_ip(raw_ip: str | None) -> str:
+    """Normalize IPv4-mapped IPv6 addresses and bucket IPv6 addresses to /64 prefixes."""
+    if not raw_ip:
+        return "unknown"
+    text = raw_ip.strip()
+    if not text:
+        return "unknown"
+    try:
+        addr = ipaddress.ip_address(text)
+    except ValueError:
+        return text
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr.ipv4_mapped is not None:
+            return str(addr.ipv4_mapped)
+        if addr.is_loopback:
+            return "::1"
+        return str(ipaddress.ip_network(f"{addr}/64", strict=False))
+    return str(addr)
 
 
 def hash_secret(secret: str) -> str:
-    """Hash a password or passcode with random salt + scrypt."""
+    """Hash a password or passcode with random salt + scrypt under bounded RAM semaphore."""
     salt = secrets.token_bytes(16)
-    digest = hashlib.scrypt(
-        secret.encode("utf-8"),
-        salt=salt,
-        n=SCRYPT_N,
-        r=SCRYPT_R,
-        p=SCRYPT_P,
-        dklen=32,
-    )
+    with SCRYPT_SEM:
+        digest = hashlib.scrypt(
+            secret.encode("utf-8"),
+            salt=salt,
+            n=SCRYPT_N,
+            r=SCRYPT_R,
+            p=SCRYPT_P,
+            maxmem=SCRYPT_MAXMEM,
+            dklen=32,
+        )
     return f"{salt.hex()}:{digest.hex()}"
 
 
 def verify_secret(secret: str, stored: str | None) -> bool:
     """Constant-time verification against a stored scrypt hash."""
-    if not stored or ":" not in stored:
+    if not stored or ":" not in stored or len(secret) > 1024:
         return False
     salt_hex, digest_hex = stored.split(":", 1)
     try:
@@ -34,15 +61,21 @@ def verify_secret(secret: str, stored: str | None) -> bool:
         expected = bytes.fromhex(digest_hex)
     except ValueError:
         return False
-    actual = hashlib.scrypt(
-        secret.encode("utf-8"),
-        salt=salt,
-        n=SCRYPT_N,
-        r=SCRYPT_R,
-        p=SCRYPT_P,
-        dklen=32,
-    )
+    with SCRYPT_SEM:
+        actual = hashlib.scrypt(
+            secret.encode("utf-8"),
+            salt=salt,
+            n=SCRYPT_N,
+            r=SCRYPT_R,
+            p=SCRYPT_P,
+            maxmem=SCRYPT_MAXMEM,
+            dklen=32,
+        )
     return hmac.compare_digest(actual, expected)
+
+
+def _hash_session_token(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
 def is_setup_complete(db: Database) -> bool:
@@ -50,11 +83,17 @@ def is_setup_complete(db: Database) -> bool:
 
 
 def setup_password(db: Database, password: str) -> None:
-    if is_setup_complete(db):
-        raise ValueError("Password is already configured")
-    if len(password) < 6:
-        raise ValueError("Password must be at least 6 characters")
-    db.set_setting("admin_password_hash", hash_secret(password))
+    if len(password) < 8 or len(password) > 1024:
+        raise ValueError("Password must be between 8 and 1024 characters")
+    pw_hash = hash_secret(password)
+    with db.lock:
+        cur = db.conn.execute(
+            "INSERT OR IGNORE INTO settings(key, value) VALUES('admin_password_hash', ?)",
+            (pw_hash,),
+        )
+        db.conn.commit()
+        if cur.rowcount != 1:
+            raise ValueError("Password is already configured")
 
 
 def verify_login(db: Database, password: str) -> bool:
@@ -65,9 +104,11 @@ def verify_login(db: Database, password: str) -> bool:
 def create_session(db: Database, ttl_days: int = 7) -> str:
     now = time.time()
     token = secrets.token_urlsafe(32)
+    token_hash = _hash_session_token(token)
+    db.execute("DELETE FROM sessions WHERE expires_at <= ?", (now,))
     db.execute(
         "INSERT INTO sessions(token, created_at, expires_at) VALUES(?, ?, ?)",
-        (token, now, now + ttl_days * 86400),
+        (token_hash, now, now + ttl_days * 86400),
     )
     return token
 
@@ -75,28 +116,43 @@ def create_session(db: Database, ttl_days: int = 7) -> str:
 def validate_session(db: Database, token: str | None) -> bool:
     if not token:
         return False
-    row = db.fetchone("SELECT expires_at FROM sessions WHERE token = ?", (token,))
+    token_hash = _hash_session_token(token)
+    row = db.fetchone("SELECT expires_at FROM sessions WHERE token = ?", (token_hash,))
     if row is None:
         return False
     if row["expires_at"] <= time.time():
-        db.execute("DELETE FROM sessions WHERE token = ?", (token,))
+        db.execute("DELETE FROM sessions WHERE token = ?", (token_hash,))
         return False
     return True
 
 
 def delete_session(db: Database, token: str | None) -> None:
     if token:
-        db.execute("DELETE FROM sessions WHERE token = ?", (token,))
+        db.execute("DELETE FROM sessions WHERE token = ?", (_hash_session_token(token),))
 
 
-def create_pair_token(db: Database, ttl_seconds: int = 300) -> str:
+def delete_all_sessions(db: Database) -> None:
+    """Revoke every active session and pending pairing token across all devices."""
+    with db.lock:
+        db.conn.execute("DELETE FROM sessions")
+        db.conn.execute("DELETE FROM pair_tokens")
+        db.conn.commit()
+
+
+def create_pair_token(db: Database, ttl_seconds: int = 300, revoke_existing: bool = True) -> str:
     now = time.time()
     token = secrets.token_urlsafe(18)
-    db.execute("DELETE FROM pair_tokens WHERE expires_at <= ? OR used = 1", (now,))
-    db.execute(
-        "INSERT INTO pair_tokens(token, created_at, expires_at, used) VALUES(?, ?, ?, 0)",
-        (token, now, now + ttl_seconds),
-    )
+    token_hash = _hash_session_token(token)
+    with db.lock:
+        if revoke_existing:
+            db.conn.execute("DELETE FROM pair_tokens WHERE expires_at <= ? OR used = 1 OR used = 0", (now,))
+        else:
+            db.conn.execute("DELETE FROM pair_tokens WHERE expires_at <= ? OR used = 1", (now,))
+        db.conn.execute(
+            "INSERT INTO pair_tokens(token, created_at, expires_at, used) VALUES(?, ?, ?, 0)",
+            (token_hash, now, now + ttl_seconds),
+        )
+        db.conn.commit()
     return token
 
 
@@ -104,11 +160,96 @@ def consume_pair_token(db: Database, token: str) -> bool:
     """Atomically mark a valid, unexpired single-use pairing token as used."""
     if not token:
         return False
+    token_hash = _hash_session_token(token)
     now = time.time()
     with db.lock:
         cur = db.conn.execute(
             "UPDATE pair_tokens SET used = 1 WHERE token = ? AND used = 0 AND expires_at > ?",
-            (token, now),
+            (token_hash, now),
         )
         db.conn.commit()
         return cur.rowcount == 1
+
+
+class RateLimiter:
+    """Thread-safe atomic, bounded sliding-window failure limiter."""
+
+    def __init__(self, max_failures: int = 8, window_seconds: float = 60.0, max_keys: int = 10_000):
+        self.max_failures = max_failures
+        self.window_seconds = window_seconds
+        self.max_keys = max(16, int(max_keys))
+        self._lock = threading.Lock()
+        self._failures: OrderedDict[str, deque[float]] = OrderedDict()
+        self._in_flight: dict[str, int] = {}
+
+    def _prune(self, key: str, now: float) -> deque[float]:
+        dq = self._failures.get(key)
+        if dq is None:
+            return deque()
+        cutoff = now - self.window_seconds
+        while dq and dq[0] <= cutoff:
+            dq.popleft()
+        if not dq:
+            self._failures.pop(key, None)
+        return dq
+
+    def _evict_if_needed(self, now: float) -> None:
+        if len(self._failures) < self.max_keys:
+            return
+        cutoff = now - self.window_seconds
+        stale = [k for k, dq in self._failures.items() if not dq or dq[-1] <= cutoff]
+        for k in stale:
+            self._failures.pop(k, None)
+        while len(self._failures) >= self.max_keys:
+            self._failures.popitem(last=False)
+
+    def try_acquire(self, key: str) -> bool:
+        """Atomically reserve an in-flight verification slot if under the limit."""
+        now = time.monotonic()
+        with self._lock:
+            dq = self._prune(key, now)
+            active = self._in_flight.get(key, 0)
+            if len(dq) + active >= self.max_failures:
+                return False
+            self._in_flight[key] = active + 1
+            return True
+
+    def finish(self, key: str, *, failed: bool) -> None:
+        """Release an in-flight slot and record failure or reset key."""
+        now = time.monotonic()
+        with self._lock:
+            active = self._in_flight.get(key, 0)
+            if active <= 1:
+                self._in_flight.pop(key, None)
+            else:
+                self._in_flight[key] = active - 1
+
+            if failed:
+                dq = self._prune(key, now)
+                if key not in self._failures:
+                    self._evict_if_needed(now)
+                dq.append(now)
+                self._failures[key] = dq
+                self._failures.move_to_end(key)
+            else:
+                self._failures.pop(key, None)
+
+    def is_limited(self, key: str) -> bool:
+        now = time.monotonic()
+        with self._lock:
+            dq = self._prune(key, now)
+            return len(dq) + self._in_flight.get(key, 0) >= self.max_failures
+
+    def record_failure(self, key: str) -> None:
+        now = time.monotonic()
+        with self._lock:
+            dq = self._prune(key, now)
+            if key not in self._failures:
+                self._evict_if_needed(now)
+            dq.append(now)
+            self._failures[key] = dq
+            self._failures.move_to_end(key)
+
+    def reset(self, key: str) -> None:
+        with self._lock:
+            self._failures.pop(key, None)

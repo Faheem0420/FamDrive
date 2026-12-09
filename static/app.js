@@ -13,7 +13,8 @@ function esc(str) {
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 }
 
 function fmtBytes(bytes) {
@@ -37,7 +38,8 @@ function showToast(msg) {
 }
 
 async function api(url, opts = {}) {
-  const res = await fetch(url, opts);
+  const headers = { ...(opts.headers || {}), "X-FamDrive-CSRF": "1" };
+  const res = await fetch(url, { ...opts, headers });
   if (res.status === 401 && !url.startsWith("/api/auth/") && !url.startsWith("/api/vault/")) {
     await boot();
     throw new Error("Session expired");
@@ -73,6 +75,7 @@ async function boot() {
   const hashTab = window.location.hash.replace("#", "");
   const initialTab = ["files", "gallery", "drop", "shares", "vault"].includes(hashTab) ? hashTab : "files";
   await refreshStorage();
+  await refreshCompressionStatus();
   switchTab(initialTab);
 }
 
@@ -91,6 +94,8 @@ $("setup-form").addEventListener("submit", async (e) => {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ password: pw }),
     });
+    $("setup-pw").value = "";
+    $("setup-pw2").value = "";
     await boot();
   } catch (err) {
     $("auth-error").textContent = err.message;
@@ -116,10 +121,23 @@ $("login-form").addEventListener("submit", async (e) => {
 
 $("logout-btn").addEventListener("click", async () => {
   await api("/api/auth/logout", { method: "POST" });
+  clearRecoveryDom();
+  pairQrLoaded = false;
+  await boot();
+});
+
+$("logout-all-btn").addEventListener("click", async () => {
+  if (!confirm("Sign out all paired phones and browsers everywhere?")) return;
+  await api("/api/auth/logout-all", { method: "POST" });
+  clearRecoveryDom();
+  pairQrLoaded = false;
+  showToast("Signed out all devices");
   await boot();
 });
 
 // --- Navigation ---
+
+let pairQrLoaded = false;
 
 function switchTab(tab) {
   state.activeTab = tab;
@@ -131,7 +149,10 @@ function switchTab(tab) {
   });
   if (tab === "files") loadFiles(state.currentPath);
   if (tab === "gallery") loadGallery();
-  if (tab === "drop") { loadPairQr(); refreshTunnelStatus(); }
+  if (tab === "drop") {
+    if (!pairQrLoaded) loadPairQr();
+    refreshTunnelStatus();
+  }
   if (tab === "shares") loadShares();
   if (tab === "vault") loadVault();
 }
@@ -145,9 +166,42 @@ async function refreshStorage() {
   const total = Math.max(s.disk_total_bytes, 1);
   const diskUsedPct = Math.min(100, Math.round(((total - s.disk_free_bytes) / total) * 100));
   $("storage-label").textContent = `${fmtBytes(s.used_bytes)} in drive`;
-  $("storage-bar").style.width = `${diskUsedPct}%`;
+  $("storage-bar").value = diskUsedPct;
   $("storage-sub").textContent = `${fmtBytes(s.disk_free_bytes)} free on SSD`;
+  const savedEl = $("storage-saved");
+  if (s.saved_bytes > 0) {
+    savedEl.textContent = `Saved ${fmtBytes(s.saved_bytes)} compressed`;
+    savedEl.classList.remove("hidden");
+  } else {
+    savedEl.classList.add("hidden");
+  }
 }
+
+async function refreshCompressionStatus() {
+  const c = await api("/api/compression/status");
+  $("compress-toggle").checked = c.enabled;
+  $("compress-engine").textContent = c.engine;
+}
+
+$("compress-toggle").addEventListener("change", async (e) => {
+  const out = await api("/api/compression/toggle", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ enabled: e.target.checked }),
+  });
+  showToast(`Lossless compression ${out.enabled ? "enabled" : "paused"}`);
+});
+
+$("btn-optimize-existing").addEventListener("click", async () => {
+  const res = await api("/api/compression/optimize", { method: "POST" });
+  showToast(
+    res.compressed > 0
+      ? `Compressed ${res.compressed} file(s), saved ${fmtBytes(res.saved_bytes)}`
+      : "No extra savings found on existing files"
+  );
+  await refreshStorage();
+  if (state.activeTab === "files") loadFiles(state.currentPath);
+});
 
 // --- Files & Resumable Uploads ---
 
@@ -185,12 +239,19 @@ function renderFileList(items) {
     const row = document.createElement("div");
     row.className = "file-row";
     const badge = item.is_dir ? "DIR" : item.kind.slice(0, 3).toUpperCase();
-    const meta = item.is_dir ? "Folder" : fmtBytes(item.size);
+    const meta = item.is_dir
+      ? "Folder"
+      : item.compressed
+        ? `${fmtBytes(item.size)} (${fmtBytes(item.disk_size)} on SSD)`
+        : fmtBytes(item.size);
+    const compPill = item.compressed
+      ? `<span class="pill green ml-xs">-${item.saved_pct}% ${esc(item.algo)}</span>`
+      : "";
     row.innerHTML = `
       <div class="file-main">
         <span class="file-icon ${item.is_dir ? "folder" : ""}">${esc(badge)}</span>
-        <div style="min-width:0;">
-          <div class="file-name">${esc(item.name)}</div>
+        <div class="min-w-0">
+          <div class="file-name">${esc(item.name)}${compPill}</div>
           <div class="muted tiny">${esc(meta)}</div>
         </div>
       </div>
@@ -289,6 +350,7 @@ async function uploadChunkWithRetry(uploadId, index, blob, attempts = 3) {
   for (let i = 0; i < attempts; i++) {
     const res = await fetch(`/api/upload/chunk/${uploadId}/${index}`, {
       method: "PUT",
+      headers: { "X-FamDrive-CSRF": "1" },
       body: blob,
     });
     if (res.ok) return;
@@ -323,7 +385,7 @@ async function uploadFilesChunked(fileList, folder = state.currentPath) {
         const pct = totalChunks ? Math.round(((idx + 1) / totalChunks) * 100) : 100;
         $("upload-status-text").textContent = `Uploading ${file.name} (${fIdx + 1}/${files.length})`;
         $("upload-pct").textContent = `${pct}%`;
-        $("upload-bar").style.width = `${pct}%`;
+        $("upload-bar").value = pct;
       }
       await api(`/api/upload/complete/${init.upload_id}`, { method: "POST" });
     }
@@ -370,7 +432,7 @@ async function openPreview(item) {
   } else if (item.kind === "video") {
     body.innerHTML = `<video src="${url}" controls autoplay playsinline></video>`;
   } else if (item.kind === "audio") {
-    body.innerHTML = `<audio src="${url}" controls style="width:100%"></audio>`;
+    body.innerHTML = `<audio src="${url}" controls class="full-audio"></audio>`;
   } else if (item.kind === "pdf") {
     body.innerHTML = `<iframe src="${url}"></iframe>`;
   } else if (item.kind === "text" && item.size < 512 * 1024) {
@@ -419,9 +481,11 @@ let lastTunnelStatus = "stopped";
 
 async function loadPairQr() {
   const data = await api("/api/auth/pair-token", { method: "POST" });
+  pairQrLoaded = true;
   $("qr-container").innerHTML = data.qr_svg;
   const activeBase = data.url.replace(/\/pair\/[^/]+$/, "");
   $("lan-url-text").textContent = activeBase;
+  $("lan-http-warn").classList.toggle("hidden", !activeBase.startsWith("http://"));
 }
 
 async function refreshTunnelStatus() {
@@ -509,7 +573,9 @@ function openShareModal(kind, targetPath, label) {
   $("share-passcode").value = "";
   $("share-hours").value = "";
   $("share-burn").checked = false;
+  $("share-max-uploads").value = "20";
   $("burn-row").classList.toggle("hidden", kind !== "download");
+  $("drop-limit-row").classList.toggle("hidden", kind !== "drop");
   $("share-modal-title").textContent = kind === "drop" ? "Create Upload Drop Link" : "Create Download Share Link";
   $("share-created-box").classList.add("hidden");
   $("share-modal").classList.remove("hidden");
@@ -523,13 +589,14 @@ $("share-form").addEventListener("submit", async (e) => {
   const kind = $("share-kind").value;
   const hrs = $("share-hours").value ? Number($("share-hours").value) : null;
   const burn = kind === "download" && $("share-burn").checked;
+  const dropMax = $("share-max-uploads").value ? Number($("share-max-uploads").value) : 20;
   const payload = {
     kind,
     target_path: $("share-target").value,
     label: $("share-label").value,
     passcode: $("share-passcode").value || null,
     expires_hours: hrs,
-    max_downloads: burn ? 1 : null,
+    max_downloads: kind === "drop" ? dropMax : (burn ? 1 : null),
   };
   const created = await api("/api/shares", {
     method: "POST",
@@ -587,7 +654,13 @@ async function loadShares() {
 
 // --- Locked Vault ---
 
+function clearRecoveryDom() {
+  $("recovery-key-text").textContent = "";
+  $("recovery-qr-box").innerHTML = "";
+}
+
 async function loadVault() {
+  clearRecoveryDom();
   const st = await api("/api/vault/status");
   state.vaultInitialized = st.initialized;
   state.vaultUnlocked = st.unlocked;
@@ -611,6 +684,7 @@ function renderVaultItems(items) {
   items.forEach((item) => {
     const row = document.createElement("div");
     row.className = "file-row";
+    const encId = encodeURIComponent(item.id);
     row.innerHTML = `
       <div class="file-main">
         <span class="file-icon">AES</span>
@@ -620,13 +694,13 @@ function renderVaultItems(items) {
         </div>
       </div>
       <div class="file-actions">
-        <a class="btn secondary small" href="/api/vault/download/${item.id}">Decrypt &amp; Download</a>
+        <a class="btn secondary small" href="/api/vault/download/${encId}">Decrypt &amp; Download</a>
         <button class="btn danger small act-vdel">Delete</button>
       </div>
     `;
     row.querySelector(".act-vdel").addEventListener("click", async () => {
       if (!confirm(`Permanently delete encrypted "${item.name}"?`)) return;
-      await api(`/api/vault/items/${item.id}`, { method: "DELETE" });
+      await api(`/api/vault/items/${encId}`, { method: "DELETE" });
       loadVault();
     });
     list.appendChild(row);
@@ -643,6 +717,8 @@ $("vault-setup-form").addEventListener("submit", async (e) => {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ passphrase: pw }),
     });
+    $("vault-setup-pw").value = "";
+    $("vault-setup-pw2").value = "";
     $("vault-setup-card").classList.add("hidden");
     $("recovery-key-text").textContent = out.recovery_key;
     $("recovery-qr-box").innerHTML = out.recovery_qr_svg;
@@ -653,7 +729,10 @@ $("vault-setup-form").addEventListener("submit", async (e) => {
 });
 
 $("btn-print-recovery").addEventListener("click", () => window.print());
-$("btn-recovery-done").addEventListener("click", loadVault);
+$("btn-recovery-done").addEventListener("click", () => {
+  clearRecoveryDom();
+  loadVault();
+});
 
 $("vault-unlock-form").addEventListener("submit", async (e) => {
   e.preventDefault();
@@ -673,7 +752,7 @@ $("vault-unlock-form").addEventListener("submit", async (e) => {
 $("vault-recover-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   try {
-    await api("/api/vault/recover", {
+    const out = await api("/api/vault/recover", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -681,8 +760,18 @@ $("vault-recover-form").addEventListener("submit", async (e) => {
         new_passphrase: $("vault-recover-newpw").value,
       }),
     });
-    showToast("Vault passphrase reset & unlocked!");
-    loadVault();
+    $("vault-recover-key").value = "";
+    $("vault-recover-newpw").value = "";
+    if (out.recovery_key) {
+      $("vault-locked-card").classList.add("hidden");
+      $("recovery-key-text").textContent = out.recovery_key;
+      $("recovery-qr-box").innerHTML = out.recovery_qr_svg;
+      $("vault-recovery-card").classList.remove("hidden");
+      showToast("Passphrase reset! Save your new rotated Emergency Key.");
+    } else {
+      showToast("Vault passphrase reset & unlocked!");
+      loadVault();
+    }
   } catch (err) {
     showToast(err.message);
   }
