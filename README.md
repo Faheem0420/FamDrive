@@ -19,13 +19,24 @@ pip install -r requirements.txt
 python run.py
 ```
 
-Or launch with remote HTTPS access enabled right away:
+Or enable same-Wi-Fi LAN access or encrypted remote HTTPS access right away:
 
 ```bash
-python run.py --remote
+python run.py --lan      # trusted home Wi-Fi HTTP access
+python run.py --remote   # encrypted HTTPS via Cloudflare Tunnel
 ```
 
 Open `http://127.0.0.1:8080` on your computer to create your password, or scan the QR code printed in your terminal (or inside **Phone & Remote** in the UI) from your phone.
+
+## Forgot Your Password?
+
+Because FamDrive runs locally with no central server or email account, resetting your login password proves ownership directly from the laptop holding your SSD:
+
+```bash
+python run.py --reset-password
+```
+
+This clears only the drive login password and revokes existing sessions—all files in `storage/`, active share links, and your Locked Vault remain untouched. Start `python run.py` and open `http://127.0.0.1:8080` to pick a new password.
 
 ## Optional: Permanent Custom Domain
 

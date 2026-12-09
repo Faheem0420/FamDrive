@@ -87,6 +87,39 @@ class FamDriveTests(unittest.TestCase):
         self.assertEqual(self.client.post("/api/auth/logout-all").status_code, 200)
         self.assertEqual(phone.get("/api/files").status_code, 401)
 
+    def test_reset_password_preserves_files_shares_and_vault(self):
+        self._setup_and_login("old-password-1")
+        self.client.post(
+            "/api/upload/simple",
+            data={"folder": ""},
+            files={"file": ("keep.txt", b"do-not-lose-me", "text/plain")},
+        )
+        share = self.client.post(
+            "/api/shares",
+            json={"kind": "download", "target_path": "keep.txt", "label": "Keep"},
+        ).json()
+        self.client.post("/api/vault/setup", json={"passphrase": "vault-pass-1"})
+
+        self.assertTrue(auth.reset_password(self.app.state.db))
+        self.assertFalse(auth.reset_password(self.app.state.db))
+
+        # Old session is invalidated and setup screen re-opens
+        self.assertEqual(self.client.get("/api/files").status_code, 401)
+        st = self.client.get("/api/auth/status").json()
+        self.assertFalse(st["setup_complete"])
+        self.assertFalse(st["authenticated"])
+
+        # Re-setup with a new password preserves files, shares, and Vault
+        self.assertEqual(
+            self.client.post("/api/auth/setup", json={"password": "new-password-2"}).status_code,
+            200,
+        )
+        dl = self.client.get("/api/download", params={"path": "keep.txt"})
+        self.assertEqual(dl.status_code, 200)
+        self.assertEqual(dl.content, b"do-not-lose-me")
+        self.assertEqual(self.client.get(f"/api/public/share/{share['id']}").json()["status"], "active")
+        self.assertTrue(self.app.state.vault.is_initialized())
+
     def test_files_resumable_upload_and_gallery_thumbs(self):
         self._setup_and_login()
 

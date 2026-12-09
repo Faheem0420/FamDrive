@@ -139,6 +139,16 @@ def delete_all_sessions(db: Database) -> None:
         db.conn.commit()
 
 
+def reset_password(db: Database) -> bool:
+    """Clear admin login password and active sessions while keeping files, shares, and Vault intact."""
+    with db.lock:
+        cur = db.conn.execute("DELETE FROM settings WHERE key = 'admin_password_hash'")
+        db.conn.execute("DELETE FROM sessions")
+        db.conn.execute("DELETE FROM pair_tokens")
+        db.conn.commit()
+        return cur.rowcount > 0
+
+
 def create_pair_token(db: Database, ttl_seconds: int = 300, revoke_existing: bool = True) -> str:
     now = time.time()
     token = secrets.token_urlsafe(18)

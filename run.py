@@ -6,7 +6,8 @@ import threading
 import uvicorn
 
 from app import auth
-from app.config import detect_lan_ip
+from app.config import AppConfig, detect_lan_ip
+from app.db import Database
 from app.main import create_app
 from app.qr import make_qr_terminal
 
@@ -44,7 +45,27 @@ def main():
     parser.add_argument("--lan", action="store_true", help="Bind 0.0.0.0 so devices on trusted home Wi-Fi can reach LAN IP")
     parser.add_argument("--host", default=None, help="Explicit bind address (overrides --lan / 127.0.0.1 default)")
     parser.add_argument("--port", type=int, default=int(os.environ.get("FAMDRIVE_PORT", "8080")))
+    parser.add_argument(
+        "--reset-password",
+        action="store_true",
+        help="Reset the local drive login password (keeps files, shares, and Vault intact) and exit",
+    )
     args = parser.parse_args()
+
+    if args.reset_password:
+        cfg = AppConfig.from_base_dir(Path(__file__).resolve().parent)
+        db = Database(cfg.db_path)
+        try:
+            cleared = auth.reset_password(db)
+        finally:
+            db.close()
+        if cleared:
+            print("FamDrive login password cleared and all active sessions revoked.")
+        else:
+            print("No drive password was configured (sessions cleared).")
+        print("Your files, share links, and Locked Vault were untouched.")
+        print(f"Run `python run.py` and open http://127.0.0.1:{args.port} to set a new password.")
+        return
 
     os.environ["FAMDRIVE_PORT"] = str(args.port)
     lan_ip = detect_lan_ip()
