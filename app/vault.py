@@ -1,4 +1,4 @@
-"""AES-256-GCM Locked Vault (FMV2 STREAM AEAD, HKDF domain separation, validated item IDs)."""
+"""AES-256-GCM Locked Vault (O(1)-RAM STREAM AEAD, HKDF keys, atomic DB/disk ops)."""
 import base64
 import hashlib
 import json
@@ -17,7 +17,8 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from . import auth
 from .db import Database
-from .files import resolve_safe_path, sanitize_name
+from .files import resolve_safe_path
+from .fs_utils import retry_win_lock, sanitize_name
 
 VAULT_MAGIC_V1 = b"FMV1"
 VAULT_MAGIC_V2 = b"FMV2"
@@ -89,7 +90,6 @@ def _decrypt_meta(vmk: bytes, item_id: str, meta_nonce: bytes, meta_ct: bytes) -
     try:
         plain = AESGCM(_derive_meta_key(vmk)).decrypt(meta_nonce, meta_ct, aad)
     except InvalidTag:
-        # Backward compatibility with items created under legacy raw-VMK metadata wrapping
         plain = AESGCM(vmk).decrypt(meta_nonce, meta_ct, aad)
     return json.loads(plain.decode("utf-8"))
 
@@ -168,19 +168,17 @@ class VaultManager:
         rk_json = json.dumps({"salt": rk_salt.hex(), "nonce": rk_nonce.hex(), "ct": rk_wrap.hex()})
 
         with self.lock_mutex:
-            with self.db.lock:
-                cur = self.db.conn.execute(
+            with self.db.transaction() as conn:
+                cur = conn.execute(
                     "INSERT OR IGNORE INTO settings(key, value) VALUES('vault_pw_wrap', ?)",
                     (pw_json,),
                 )
                 if cur.rowcount != 1:
-                    self.db.conn.commit()
                     raise VaultError(409, "Vault is already set up")
-                self.db.conn.execute(
+                conn.execute(
                     "INSERT OR REPLACE INTO settings(key, value) VALUES('vault_rk_wrap', ?)",
                     (rk_json,),
                 )
-                self.db.conn.commit()
             self._unlocked[self._session_key(session_token)] = (vmk, time.monotonic())
         return recovery_key
 
@@ -213,7 +211,7 @@ class VaultManager:
     def reset_passphrase_with_recovery(
         self, recovery_key: str, new_passphrase: str, session_token: str
     ) -> str | None:
-        """Verify current recovery key, rotate passphrase + recovery key, and unlock session."""
+        """Verify current recovery key, rotate passphrase + recovery key atomically, and unlock session."""
         if len(new_passphrase) < 8 or len(new_passphrase) > 1024:
             raise VaultError(400, "New vault passphrase must be between 8 and 1024 characters")
         vmk = self._unwrap_vmk("vault_rk_wrap", _normalize_recovery_key(recovery_key), b"famdrive-vault-rk")
@@ -234,18 +232,17 @@ class VaultManager:
         pw_json = json.dumps({"salt": pw_salt.hex(), "nonce": pw_nonce.hex(), "ct": pw_wrap.hex()})
         rk_json = json.dumps({"salt": rk_salt.hex(), "nonce": rk_nonce.hex(), "ct": rk_wrap.hex()})
         with self.lock_mutex:
-            with self.db.lock:
-                self.db.conn.execute(
+            with self.db.transaction() as conn:
+                conn.execute(
                     "INSERT INTO settings(key, value) VALUES('vault_pw_wrap', ?) "
                     "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                     (pw_json,),
                 )
-                self.db.conn.execute(
+                conn.execute(
                     "INSERT INTO settings(key, value) VALUES('vault_rk_wrap', ?) "
                     "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                     (rk_json,),
                 )
-                self.db.conn.commit()
             self._unlocked.clear()
             self._unlocked[self._session_key(session_token)] = (vmk, time.monotonic())
         return new_rk
@@ -262,7 +259,7 @@ class VaultManager:
 
     def _encrypt_chunks_to_disk(
         self, vmk: bytes, item_id: str, total_size: int, chunk_iter
-    ) -> None:
+    ) -> Path:
         file_salt = secrets.token_bytes(32)
         file_aes = AESGCM(_derive_file_dek(vmk, file_salt))
         fmv_path = self.vault_dir / f"{item_id}.fmv"
@@ -297,6 +294,7 @@ class VaultManager:
                     if bytes_done != total_size:
                         raise VaultError(400, "Vault upload byte count mismatch")
             tmp_path.replace(fmv_path)
+            return fmv_path
         except Exception:
             if tmp_path.exists():
                 tmp_path.unlink()
@@ -316,13 +314,21 @@ class VaultManager:
         meta_ct = meta_aes.encrypt(meta_nonce, meta_plain, item_id.encode("ascii"))
 
         chunks = (raw_bytes[i:i + VAULT_CHUNK_SIZE] for i in range(0, total_size, VAULT_CHUNK_SIZE))
-        self._encrypt_chunks_to_disk(vmk, item_id, total_size, chunks)
+        fmv_path = self._encrypt_chunks_to_disk(vmk, item_id, total_size, chunks)
 
         now = time.time()
-        self.db.execute(
-            "INSERT INTO vault_items(id, meta_nonce, meta_ct, size_bytes, created_at) VALUES(?, ?, ?, ?, ?)",
-            (item_id, meta_nonce, meta_ct, total_size, now),
-        )
+        try:
+            self.db.execute(
+                "INSERT INTO vault_items(id, meta_nonce, meta_ct, size_bytes, created_at) VALUES(?, ?, ?, ?, ?)",
+                (item_id, meta_nonce, meta_ct, total_size, now),
+            )
+        except Exception:
+            if fmv_path.exists():
+                try:
+                    fmv_path.unlink()
+                except OSError:
+                    pass
+            raise
         return {
             "id": item_id,
             "name": clean_name,
@@ -334,7 +340,7 @@ class VaultManager:
     def encrypt_and_store_from_file(
         self, session_token: str | None, filename: str, mime: str, src_path: Path, total_size: int
     ) -> dict:
-        """Encrypt `src_path` in O(1) RAM chunks into Vault storage."""
+        """Encrypt `src_path` in O(1) RAM chunks into Vault storage with DB/disk rollback."""
         vmk = self._require_vmk(session_token)
         clean_name = sanitize_name(filename)
         item_id = secrets.token_hex(16)
@@ -354,13 +360,21 @@ class VaultManager:
                         break
                     yield buf
 
-        self._encrypt_chunks_to_disk(vmk, item_id, total_size, _read_chunks())
+        fmv_path = self._encrypt_chunks_to_disk(vmk, item_id, total_size, _read_chunks())
 
         now = time.time()
-        self.db.execute(
-            "INSERT INTO vault_items(id, meta_nonce, meta_ct, size_bytes, created_at) VALUES(?, ?, ?, ?, ?)",
-            (item_id, meta_nonce, meta_ct, total_size, now),
-        )
+        try:
+            self.db.execute(
+                "INSERT INTO vault_items(id, meta_nonce, meta_ct, size_bytes, created_at) VALUES(?, ?, ?, ?, ?)",
+                (item_id, meta_nonce, meta_ct, total_size, now),
+            )
+        except Exception:
+            if fmv_path.exists():
+                try:
+                    fmv_path.unlink()
+                except OSError:
+                    pass
+            raise
         return {
             "id": item_id,
             "name": clean_name,
@@ -391,7 +405,8 @@ class VaultManager:
             )
         return items
 
-    def decrypt_item(self, session_token: str | None, item_id: str) -> tuple[str, str, bytes]:
+    def open_decrypt_stream(self, session_token: str | None, item_id: str):
+        """Validate header/metadata upfront and return `(name, mime, expected_size, chunk_iter)` in O(1) RAM."""
         vmk = self._require_vmk(session_token)
         _validate_item_id(item_id)
         try:
@@ -414,21 +429,41 @@ class VaultManager:
         if "size" in meta and meta["size"] != expected_size:
             raise VaultError(500, "Vault metadata size mismatch")
 
-        out = bytearray()
+        in_f = fmv_path.open("rb")
         max_ct_len = VAULT_CHUNK_SIZE + 16
         try:
-            with fmv_path.open("rb") as in_f:
-                magic = in_f.read(4)
+            magic = in_f.read(4)
+            if magic == VAULT_MAGIC_V2:
+                file_salt = in_f.read(32)
+                size_raw = in_f.read(8)
+                if len(file_salt) != 32 or len(size_raw) != 8:
+                    raise VaultError(500, "Corrupt vault file header")
+                total_size = struct.unpack(">Q", size_raw)[0]
+                if total_size != expected_size:
+                    raise VaultError(500, "Vault size tampering detected")
+                file_aes = AESGCM(_derive_file_dek(vmk, file_salt))
+                base_nonce = b""
+            elif magic == VAULT_MAGIC_V1:
+                base_nonce = in_f.read(12)
+                size_raw = in_f.read(8)
+                if len(base_nonce) != 12 or len(size_raw) != 8:
+                    raise VaultError(500, "Corrupt vault file header")
+                total_size = struct.unpack(">Q", size_raw)[0]
+                if total_size != expected_size:
+                    raise VaultError(500, "Vault size tampering detected")
+                file_salt = b""
+                file_aes = AESGCM(vmk)
+            else:
+                raise VaultError(500, "Corrupt vault file header")
+        except Exception:
+            in_f.close()
+            raise
+
+        def _stream_chunks():
+            emitted = 0
+            idx = 0
+            try:
                 if magic == VAULT_MAGIC_V2:
-                    file_salt = in_f.read(32)
-                    size_raw = in_f.read(8)
-                    if len(file_salt) != 32 or len(size_raw) != 8:
-                        raise VaultError(500, "Corrupt vault file header")
-                    total_size = struct.unpack(">Q", size_raw)[0]
-                    if total_size != expected_size:
-                        raise VaultError(500, "Vault size tampering detected")
-                    file_aes = AESGCM(_derive_file_dek(vmk, file_salt))
-                    idx = 0
                     while True:
                         len_bytes = in_f.read(4)
                         if len(len_bytes) == 0:
@@ -441,25 +476,17 @@ class VaultManager:
                         ct = in_f.read(ct_len)
                         if len(ct) != ct_len:
                             raise VaultError(500, "Truncated vault chunk payload")
-                        is_final = 1 if (len(out) + VAULT_CHUNK_SIZE >= total_size) else 0
+                        is_final = 1 if (emitted + VAULT_CHUNK_SIZE >= total_size) else 0
                         aad = struct.pack(">16s32sQIB", bytes.fromhex(item_id), file_salt, total_size, idx, is_final)
                         plain_chunk = file_aes.decrypt(_v2_chunk_nonce(idx, is_final), ct, aad)
-                        out.extend(plain_chunk)
+                        emitted += len(plain_chunk)
                         idx += 1
+                        yield plain_chunk
                         if is_final:
                             if in_f.read(1) != b"":
                                 raise VaultError(500, "Unexpected trailing vault data")
                             break
-                elif magic == VAULT_MAGIC_V1:
-                    legacy_aes = AESGCM(vmk)
-                    base_nonce = in_f.read(12)
-                    size_raw = in_f.read(8)
-                    if len(base_nonce) != 12 or len(size_raw) != 8:
-                        raise VaultError(500, "Corrupt vault file header")
-                    total_size = struct.unpack(">Q", size_raw)[0]
-                    if total_size != expected_size:
-                        raise VaultError(500, "Vault size tampering detected")
-                    idx = 0
+                else:
                     while True:
                         len_bytes = in_f.read(4)
                         if total_size == 0 and idx == 0 and len(len_bytes) == 0:
@@ -473,22 +500,29 @@ class VaultManager:
                         if len(ct) != ct_len:
                             raise VaultError(500, "Truncated vault chunk payload")
                         aad = f"{item_id}:{idx}".encode("ascii")
-                        out.extend(legacy_aes.decrypt(_v1_chunk_nonce(base_nonce, idx), ct, aad))
+                        plain_chunk = file_aes.decrypt(_v1_chunk_nonce(base_nonce, idx), ct, aad)
+                        emitted += len(plain_chunk)
                         idx += 1
-                        if len(out) >= total_size:
+                        yield plain_chunk
+                        if emitted >= total_size:
                             break
                     if in_f.read(1) != b"":
                         raise VaultError(500, "Unexpected trailing vault data")
-                else:
-                    raise VaultError(500, "Corrupt vault file header")
-        except VaultError:
-            raise
-        except (InvalidTag, struct.error, ValueError) as exc:
-            raise VaultError(500, "Vault integrity check failed") from exc
 
-        if len(out) != expected_size:
-            raise VaultError(500, "Vault decrypted size mismatch")
-        return meta["name"], meta["mime"], bytes(out)
+                if emitted != expected_size:
+                    raise VaultError(500, "Vault decrypted size mismatch")
+            except VaultError:
+                raise
+            except (InvalidTag, struct.error, ValueError) as exc:
+                raise VaultError(500, "Vault integrity check failed") from exc
+            finally:
+                in_f.close()
+
+        return meta["name"], meta["mime"], expected_size, _stream_chunks()
+
+    def decrypt_item(self, session_token: str | None, item_id: str) -> tuple[str, str, bytes]:
+        name, mime, _, chunks = self.open_decrypt_stream(session_token, item_id)
+        return name, mime, b"".join(chunks)
 
     def delete_item(self, session_token: str | None, item_id: str) -> bool:
         self._require_vmk(session_token)
@@ -498,9 +532,10 @@ class VaultManager:
         except ValueError as exc:
             raise VaultError(400, "Invalid vault item ID") from exc
 
-        deleted = self.db.execute("DELETE FROM vault_items WHERE id = ?", (item_id,)) > 0
-        if not deleted:
+        row = self.db.fetchone("SELECT id FROM vault_items WHERE id = ?", (item_id,))
+        if row is None:
             return False
         if fmv_path.exists():
-            fmv_path.unlink()
-        return True
+            retry_win_lock(fmv_path.unlink)
+        deleted = self.db.execute("DELETE FROM vault_items WHERE id = ?", (item_id,)) > 0
+        return deleted

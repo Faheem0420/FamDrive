@@ -1,4 +1,4 @@
-"""Transparent, SHA-256-verified lossless compression engine (FMC1 + seekable FMC2)."""
+"""Transparent, SHA-256-verified lossless compression engine (FMC1 + seekable O(1)-RAM FMC2)."""
 import hashlib
 import io
 import os
@@ -9,6 +9,17 @@ import tempfile
 import threading
 import zlib
 
+from .fs_utils import (
+    DEFAULT_MIN_FREE_BYTES,
+    FMC_EXT,
+    PATH_RESERVE_LOCK,
+    check_free_disk_space,
+    is_link_or_junction,
+    retry_win_lock,
+    sanitize_name,
+    strip_fmc_suffixes,
+)
+
 try:
     import zstandard as zstd
 except ImportError:
@@ -18,8 +29,6 @@ try:
     import imagecodecs
 except ImportError:
     imagecodecs = None
-
-FMC_EXT = ".fmc"
 
 FMC1_MAGIC = b"FMC1"
 HEADER1_STRUCT = struct.Struct(">4sBQ32s")
@@ -38,11 +47,12 @@ SEEKABLE_FOOTER_MAGIC = 0x8F92EAB1
 FRAME_SIZE = 1024 * 1024  # 1 MiB independent seekable frames
 MIN_COMPRESS_SIZE = 1024
 MIN_SAVINGS_RATIO = 0.95
-MAX_DECOMPRESS_BYTES = 256 * 1024 * 1024  # Bound single-shot in-memory decompression
+MAX_DECOMPRESS_BYTES = 256 * 1024 * 1024
 
 JXL_MIN_SIZE = 16 * 1024
 JXL_MAX_SIZE = 50 * 1024 * 1024
 _JXL_SEM = threading.Semaphore(1)
+_OPTIMIZE_LOCK = threading.Lock()
 
 SKIP_EXTS = {
     ".jpg", ".jpeg", ".png", ".gif", ".webp", ".avif", ".heic",
@@ -67,13 +77,6 @@ def logical_name(path: Path) -> str:
     while name.lower().endswith(FMC_EXT):
         name = name[:-len(FMC_EXT)]
     return name or "file"
-
-
-def strip_fmc_suffixes(name: str) -> str:
-    cleaned = name.strip()
-    while cleaned.lower().endswith(FMC_EXT):
-        cleaned = cleaned[:-len(FMC_EXT)].strip()
-    return cleaned or "file"
 
 
 def _is_jpeg_name(filename: str) -> bool:
@@ -376,8 +379,81 @@ def iter_fmc_range(path: Path, start: int, end: int, spans: list[tuple[int, int,
             raise ValueError("Lossless integrity check failed: SHA-256 mismatch")
         return
 
+    for chunk in iter_fmc_stream(path, hdr):
+        # Legacy single-stream slicing
+        if start == 0 and end == orig_size - 1:
+            yield chunk
+        else:
+            break
+    else:
+        return
     plain = decompress_file(path)
     yield plain[start:end + 1]
+
+
+def iter_fmc_stream(path: Path, hdr: dict | None = None):
+    """Stream full legacy Zstd/Zlib/JXL `.fmc` decompression in O(1) RAM."""
+    if hdr is None:
+        hdr = read_fmc_header(path)
+    algo_id = hdr["algo_id"]
+    orig_size = hdr["original_size"]
+    if algo_id == ALGO_ZSTD_SEEKABLE:
+        if orig_size > 0:
+            yield from iter_fmc_range(path, 0, orig_size - 1)
+        return
+    if orig_size > MAX_DECOMPRESS_BYTES:
+        raise ValueError("Compressed file exceeds safe in-memory decompression limit")
+    if algo_id == ALGO_JXL_JPEG:
+        yield decompress_file(path)
+        return
+
+    sha = hashlib.sha256()
+    emitted = 0
+    with path.open("rb") as f:
+        f.seek(hdr["header_size"])
+        if algo_id == ALGO_ZSTD:
+            if zstd is None:
+                raise ValueError("zstandard package is required to read this .fmc file")
+            with zstd.ZstdDecompressor().stream_reader(f) as reader:
+                while True:
+                    chunk = reader.read(256 * 1024)
+                    if not chunk:
+                        break
+                    emitted += len(chunk)
+                    if emitted > orig_size:
+                        raise ValueError("Lossless integrity check failed: size mismatch")
+                    sha.update(chunk)
+                    yield chunk
+        elif algo_id == ALGO_ZLIB:
+            dobj = zlib.decompressobj()
+            while True:
+                raw_in = f.read(256 * 1024)
+                if not raw_in:
+                    break
+                rem = max(1, orig_size - emitted + 1)
+                chunk = dobj.decompress(raw_in, max_length=rem)
+                if dobj.unconsumed_tail:
+                    raise ValueError("Lossless integrity check failed: size mismatch")
+                if chunk:
+                    emitted += len(chunk)
+                    if emitted > orig_size:
+                        raise ValueError("Lossless integrity check failed: size mismatch")
+                    sha.update(chunk)
+                    yield chunk
+            if not dobj.eof:
+                raise ValueError("Corrupt zlib payload")
+            tail = dobj.flush()
+            if tail:
+                emitted += len(tail)
+                sha.update(tail)
+                yield tail
+        else:
+            raise ValueError(f"Unsupported compression algorithm ID: {algo_id}")
+
+    if emitted != orig_size:
+        raise ValueError("Lossless integrity check failed: size mismatch")
+    if sha.hexdigest() != hdr["sha256_hex"]:
+        raise ValueError("Lossless integrity check failed: SHA-256 mismatch")
 
 
 def decompress_bytes(framed: bytes) -> bytes:
@@ -442,9 +518,7 @@ def decompress_file(path: Path) -> bytes:
 
 
 def _unique_logical_base(directory: Path, filename: str) -> Path:
-    from . import files as _files
-
-    clean = _files.sanitize_name(filename)
+    clean = sanitize_name(filename)
     candidate = directory / clean
     if not candidate.exists() and not candidate.with_name(candidate.name + FMC_EXT).exists():
         return candidate
@@ -460,9 +534,7 @@ def _unique_logical_base(directory: Path, filename: str) -> Path:
 
 def write_maybe_compressed(directory: Path, filename: str, raw: bytes, enabled: bool = True) -> Path:
     """Write `raw` atomically to `directory`, storing `.fmc` if lossless compression saves >=5%."""
-    from . import files as _files
-
-    clean = _files.sanitize_name(filename)
+    clean = sanitize_name(filename)
     if enabled:
         out_bytes, did_compress, _ = compress_bytes(raw, clean)
     else:
@@ -473,7 +545,7 @@ def write_maybe_compressed(directory: Path, filename: str, raw: bytes, enabled: 
     tmp_path = Path(tmp_name)
     try:
         tmp_path.write_bytes(out_bytes)
-        with _files.PATH_RESERVE_LOCK:
+        with PATH_RESERVE_LOCK:
             base_path = _unique_logical_base(directory, clean)
             final_path = base_path.with_name(base_path.name + FMC_EXT) if did_compress else base_path
             tmp_path.replace(final_path)
@@ -490,13 +562,11 @@ def write_maybe_compressed_from_file(
     src_tmp_path: Path,
     total_size: int,
     enabled: bool = True,
-    min_free_bytes: int = 1024 * 1024 * 1024,
+    min_free_bytes: int = DEFAULT_MIN_FREE_BYTES,
 ) -> Path:
     """Move/compress `src_tmp_path` into `directory` in O(1) RAM without full-file buffering."""
-    from . import files as _files
-
-    clean = _files.sanitize_name(filename)
-    _files.check_free_disk_space(directory, total_size, min_free_bytes)
+    clean = sanitize_name(filename)
+    check_free_disk_space(directory, total_size, min_free_bytes)
 
     tmp_fmc: Path | None = None
     did_compress = False
@@ -536,7 +606,7 @@ def write_maybe_compressed_from_file(
                 raise
 
     try:
-        with _files.PATH_RESERVE_LOCK:
+        with PATH_RESERVE_LOCK:
             base_path = _unique_logical_base(directory, clean)
             if did_compress and tmp_fmc is not None:
                 final_path = base_path.with_name(base_path.name + FMC_EXT)
@@ -569,63 +639,77 @@ def _iter_file_chunks(path: Path, chunk_size: int = FRAME_SIZE):
             yield buf
 
 
-def compress_existing_files(storage_dir: Path) -> dict:
-    """Retroactively compress existing uncompressed compressible files via O(1) streaming."""
-    from . import files as _files
+def compress_existing_files(storage_dir: Path, min_free_bytes: int = DEFAULT_MIN_FREE_BYTES) -> dict:
+    """Retroactively compress existing uncompressed compressible files safely under lock."""
+    if not _OPTIMIZE_LOCK.acquire(blocking=False):
+        raise FileExistsError("Compression optimization is already running")
+    try:
+        root = storage_dir.resolve()
+        scanned = 0
+        compressed = 0
+        saved_bytes = 0
 
-    root = storage_dir.resolve()
-    scanned = 0
-    compressed = 0
-    saved_bytes = 0
-
-    for p in list(root.rglob("*")):
-        if _files.is_link_or_junction(p) or not p.is_file() or p.name.endswith(".famtmp") or is_fmc_path(p):
-            continue
-        scanned += 1
-        size = p.stat().st_size
-        if not should_try_compress(p.name, size):
-            continue
-        fmc_path = p.with_name(p.name + FMC_EXT)
-        if fmc_path.exists():
-            continue
-
-        fd, tmp_name = tempfile.mkstemp(dir=p.parent, prefix=".opt_", suffix=".famtmp")
-        os.close(fd)
-        tmp_path = Path(tmp_name)
-
-        if _is_jpeg_name(p.name):
-            raw = p.read_bytes()
-            framed, did_compress, info = compress_bytes(raw, p.name)
-            if not did_compress:
-                if tmp_path.exists():
-                    tmp_path.unlink()
+        for p in list(root.rglob("*")):
+            if is_link_or_junction(p) or not p.is_file() or p.name.endswith(".famtmp") or is_fmc_path(p):
                 continue
-            try:
-                tmp_path.write_bytes(framed)
-                tmp_path.replace(fmc_path)
-            except Exception:
-                if tmp_path.exists():
-                    tmp_path.unlink()
-                raise
-        else:
-            if not probe_compressible_file(p, size):
-                if tmp_path.exists():
-                    tmp_path.unlink()
+            scanned += 1
+            size = p.stat().st_size
+            if not should_try_compress(p.name, size):
                 continue
-            try:
-                did_compress, info = compress_stream_to_fmc(_iter_file_chunks(p), size, tmp_path, p.name)
+            fmc_path = p.with_name(p.name + FMC_EXT)
+            if fmc_path.exists():
+                continue
+            check_free_disk_space(p.parent, size, min_free_bytes)
+
+            fd, tmp_name = tempfile.mkstemp(dir=p.parent, prefix=".opt_", suffix=".famtmp")
+            os.close(fd)
+            tmp_path = Path(tmp_name)
+
+            if _is_jpeg_name(p.name):
+                raw = p.read_bytes()
+                framed, did_compress, info = compress_bytes(raw, p.name)
                 if not did_compress:
                     if tmp_path.exists():
                         tmp_path.unlink()
                     continue
-                tmp_path.replace(fmc_path)
-            except Exception:
-                if tmp_path.exists():
-                    tmp_path.unlink()
-                raise
+                try:
+                    tmp_path.write_bytes(framed)
+                    tmp_path.replace(fmc_path)
+                except Exception:
+                    if tmp_path.exists():
+                        tmp_path.unlink()
+                    raise
+            else:
+                if not probe_compressible_file(p, size):
+                    if tmp_path.exists():
+                        tmp_path.unlink()
+                    continue
+                try:
+                    did_compress, info = compress_stream_to_fmc(_iter_file_chunks(p), size, tmp_path, p.name)
+                    if not did_compress:
+                        if tmp_path.exists():
+                            tmp_path.unlink()
+                        continue
+                    tmp_path.replace(fmc_path)
+                except Exception:
+                    if tmp_path.exists():
+                        tmp_path.unlink()
+                    raise
 
-        p.unlink()
-        compressed += 1
-        saved_bytes += max(0, info["original_size"] - info["disk_size"])
+            try:
+                retry_win_lock(p.unlink)
+            except OSError:
+                # Compensating rollback: avoid leaving duplicate file + file.fmc
+                if fmc_path.exists():
+                    try:
+                        fmc_path.unlink()
+                    except OSError:
+                        pass
+                continue
 
-    return {"scanned": scanned, "compressed": compressed, "saved_bytes": saved_bytes}
+            compressed += 1
+            saved_bytes += max(0, info["original_size"] - info["disk_size"])
+
+        return {"scanned": scanned, "compressed": compressed, "saved_bytes": saved_bytes}
+    finally:
+        _OPTIMIZE_LOCK.release()

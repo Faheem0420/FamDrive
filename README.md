@@ -38,6 +38,10 @@ python run.py --reset-password
 
 This clears only the drive login password and revokes existing sessions—all files in `storage/`, active share links, and your Locked Vault remain untouched. Start `python run.py` and open `http://127.0.0.1:8080` to pick a new password.
 
+## Windows Security Tip
+
+Install FamDrive inside your personal Windows user folder (such as `Desktop\FamDrive` or `%USERPROFILE%\FamDrive`) rather than a public shared directory so Windows NTFS permissions restrict `data\` and `vault_storage\` to your Windows user account.
+
 ## Optional: Permanent Custom Domain
 
 If you want a permanent subdomain (instead of a fresh `*.trycloudflare.com` link on each run), set a Cloudflare Named Tunnel token before launching:

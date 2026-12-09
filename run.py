@@ -1,6 +1,5 @@
-"""One-command launcher for FamDrive (safe bind defaults, post-bind tunnel start, --remote guard)."""
+"""One-command launcher for FamDrive (safe defaults, post-bind tunnel start, graceful shutdown)."""
 import argparse
-import os
 from pathlib import Path
 import threading
 import uvicorn
@@ -15,11 +14,10 @@ from app.qr import make_qr_terminal
 class _FamDriveServer(uvicorn.Server):
     """Starts Cloudflare Tunnel only AFTER Uvicorn successfully binds the local port."""
 
-    def __init__(self, config: uvicorn.Config, app, auto_tunnel: bool, lan_url: str):
+    def __init__(self, config: uvicorn.Config, app, auto_tunnel: bool):
         super().__init__(config)
         self._fam_app = app
         self._auto_tunnel = auto_tunnel
-        self._lan_url = lan_url
 
     async def startup(self, sockets=None):
         await super().startup(sockets=sockets)
@@ -27,10 +25,9 @@ class _FamDriveServer(uvicorn.Server):
             def _launch_tunnel():
                 print("  Starting Cloudflare Tunnel (downloads pinned cloudflared on first run)...")
                 self._fam_app.state.tunnel.start()
-                public_url = self._fam_app.state.tunnel.wait_until_ready(timeout_s=45.0)
+                public_url = self._fam_app.state.tunnel.wait_until_ready(timeout_s=60.0)
                 if public_url:
-                    print(f"  Remote  : {public_url}")
-                    print("  Scan from your phone anywhere (cellular / uni Wi-Fi):")
+                    print(f"  Remote  : {public_url}  (login URL; pair phones inside Web UI -> Phone & Remote)")
                     print(make_qr_terminal(public_url), end="")
                 else:
                     snap = self._fam_app.state.tunnel.snapshot()
@@ -45,7 +42,7 @@ def main():
     parser.add_argument("--lan", action="store_true", help="Bind 0.0.0.0 so devices on trusted home Wi-Fi can reach LAN IP (default)")
     parser.add_argument("--local-only", action="store_true", help="Bind 127.0.0.1 only (disables same-Wi-Fi LAN QR access)")
     parser.add_argument("--host", default=None, help="Explicit bind address (overrides --local-only / default 0.0.0.0)")
-    parser.add_argument("--port", type=int, default=int(os.environ.get("FAMDRIVE_PORT", "8080")))
+    parser.add_argument("--port", type=int, default=AppConfig.port)
     parser.add_argument(
         "--reset-password",
         action="store_true",
@@ -54,7 +51,7 @@ def main():
     args = parser.parse_args()
 
     if args.reset_password:
-        cfg = AppConfig.from_base_dir(Path(__file__).resolve().parent)
+        cfg = AppConfig.from_base_dir(Path(__file__).resolve().parent, port=args.port)
         db = Database(cfg.db_path)
         try:
             cleared = auth.reset_password(db)
@@ -68,12 +65,11 @@ def main():
         print(f"Run `python run.py` and open http://127.0.0.1:{args.port} to set a new password.")
         return
 
-    os.environ["FAMDRIVE_PORT"] = str(args.port)
     lan_ip = detect_lan_ip()
     local_url = f"http://127.0.0.1:{args.port}"
     lan_url = f"http://{lan_ip}:{args.port}"
 
-    app = create_app(Path(__file__).resolve().parent)
+    app = create_app(Path(__file__).resolve().parent, port=args.port)
     setup_done = auth.is_setup_complete(app.state.db)
 
     if args.host:
@@ -104,12 +100,18 @@ def main():
             auto_tunnel = True
     elif bind_host in ("0.0.0.0", "::"):
         print("  Tip: pass --remote for encrypted HTTPS via Cloudflare Tunnel anywhere.")
-        print("  Scan from your phone on the same Wi-Fi:")
+        print("  Scan for quick Wi-Fi login page (or use Phone & Remote QR to pair):")
         print(make_qr_terminal(lan_url), end="")
 
     print("=" * 56)
-    config = uvicorn.Config(app, host=bind_host, port=args.port, log_level="warning")
-    server = _FamDriveServer(config, app, auto_tunnel=auto_tunnel, lan_url=lan_url)
+    config = uvicorn.Config(
+        app,
+        host=bind_host,
+        port=args.port,
+        log_level="warning",
+        timeout_graceful_shutdown=5,
+    )
+    server = _FamDriveServer(config, app, auto_tunnel=auto_tunnel)
     try:
         server.run()
     finally:

@@ -1,12 +1,13 @@
-"""Built-in Cloudflare Tunnel manager (pinned SHA-256, safe binary lookup, strict URLs, minimal env)."""
+"""Built-in Cloudflare Tunnel manager (pinned SHA-256, Win32 Job Object, reconnect, log rotation)."""
 import atexit
 from collections import deque
+import ctypes
+from ctypes import wintypes
 import hashlib
 import os
 from pathlib import Path
 import platform
 import re
-import shutil
 import subprocess
 import sys
 import tarfile
@@ -15,11 +16,12 @@ import threading
 import time
 from urllib.parse import urlparse
 import urllib.request
-import weakref
+from weakref import WeakSet
 
 TRYCLOUDFLARE_RE = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com", re.IGNORECASE)
 _ERR_LINE_RE = re.compile(r"\b(ERR|FTL|failed|error|unable|timeout|timed out|x509)\b", re.IGNORECASE)
 _DOWNLOAD_LOCK = threading.Lock()
+_ACTIVE_MANAGERS: WeakSet["TunnelManager"] = WeakSet()
 
 CLOUDFLARED_VERSION = "2026.12.0"
 CLOUDFLARED_SHA256 = {
@@ -53,6 +55,81 @@ _ALLOWED_ENV_KEYS = (
     "SSL_CERT_FILE",
     "REQUESTS_CA_BUNDLE",
 )
+
+
+def _shutdown_all_tunnels() -> None:
+    for mgr in list(_ACTIVE_MANAGERS):
+        try:
+            mgr.stop()
+        except Exception:
+            pass
+
+
+atexit.register(_shutdown_all_tunnels)
+
+
+class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("PerProcessUserTimeLimit", ctypes.c_int64),
+        ("PerJobUserTimeLimit", ctypes.c_int64),
+        ("LimitFlags", wintypes.DWORD),
+        ("MinimumWorkingSetSize", ctypes.c_size_t),
+        ("MaximumWorkingSetSize", ctypes.c_size_t),
+        ("ActiveProcessLimit", wintypes.DWORD),
+        ("Affinity", ctypes.c_size_t),
+        ("PriorityClass", wintypes.DWORD),
+        ("SchedulingClass", wintypes.DWORD),
+    ]
+
+
+class _IO_COUNTERS(ctypes.Structure):
+    _fields_ = [
+        ("ReadOperationCount", ctypes.c_uint64),
+        ("WriteOperationCount", ctypes.c_uint64),
+        ("OtherOperationCount", ctypes.c_uint64),
+        ("ReadTransferCount", ctypes.c_uint64),
+        ("WriteTransferCount", ctypes.c_uint64),
+        ("OtherTransferCount", ctypes.c_uint64),
+    ]
+
+
+class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+        ("IoInfo", _IO_COUNTERS),
+        ("ProcessMemoryLimit", ctypes.c_size_t),
+        ("JobMemoryLimit", ctypes.c_size_t),
+        ("PeakProcessMemoryUsed", ctypes.c_size_t),
+        ("PeakJobMemoryUsed", ctypes.c_size_t),
+    ]
+
+
+def _create_kill_on_close_job(proc: subprocess.Popen):
+    """Attach child process to a Windows Job Object with KILL_ON_JOB_CLOSE (no zombie processes)."""
+    if sys.platform != "win32" or proc._handle is None:
+        return None
+    try:
+        k32 = ctypes.windll.kernel32
+        job = k32.CreateJobObjectW(None, None)
+        if not job:
+            return None
+        info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+        info.BasicLimitInformation.LimitFlags = 0x00002000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        ok = k32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info))
+        if not ok or not k32.AssignProcessToJobObject(job, int(proc._handle)):
+            k32.CloseHandle(job)
+            return None
+        return job
+    except Exception:
+        return None
+
+
+def _close_job_handle(job) -> None:
+    if job is not None and sys.platform == "win32":
+        try:
+            ctypes.windll.kernel32.CloseHandle(job)
+        except Exception:
+            pass
 
 
 def validate_custom_url(raw_url: str | None) -> str | None:
@@ -119,7 +196,7 @@ def _is_under_trusted_os_dir(path: Path, trusted_dirs: list[Path]) -> bool:
 
 
 def _safe_system_dirs() -> list[Path]:
-    """Return absolute PATH directories excluding untrusted CWD entries (prevents Windows hijack)."""
+    """Return absolute PATH directories excluding untrusted CWD entries."""
     try:
         cwd_res = Path.cwd().resolve()
     except OSError:
@@ -147,7 +224,6 @@ def _safe_system_dirs() -> list[Path]:
 
 
 def _safe_system_path() -> str:
-    """Return PATH string filtered to safe absolute directories."""
     return os.pathsep.join(str(d) for d in _safe_system_dirs())
 
 
@@ -187,7 +263,7 @@ def _verify_sha256(path: Path, asset_name: str) -> None:
         raise RuntimeError("cloudflared SHA-256 verification failed")
 
 
-def ensure_cloudflared(bin_dir: Path) -> Path:
+def ensure_cloudflared(bin_dir: Path, cancel_check=None) -> Path:
     """Return a ready cloudflared binary, downloading and verifying the pinned official release."""
     with _DOWNLOAD_LOCK:
         existing = find_cloudflared(bin_dir)
@@ -204,7 +280,13 @@ def ensure_cloudflared(bin_dir: Path) -> Path:
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "FamDrive/1.0"})
             with urllib.request.urlopen(req, timeout=120) as resp, tmp_dl.open("wb") as out_f:
-                shutil.copyfileobj(resp, out_f)
+                while True:
+                    if cancel_check and cancel_check():
+                        raise RuntimeError("Tunnel download cancelled")
+                    buf = resp.read(64 * 1024)
+                    if not buf:
+                        break
+                    out_f.write(buf)
 
             _verify_sha256(tmp_dl, asset_name)
 
@@ -224,7 +306,11 @@ def ensure_cloudflared(bin_dir: Path) -> Path:
                     tmp_bin = Path(ex_name)
                     try:
                         with tmp_bin.open("wb") as out_f:
-                            shutil.copyfileobj(extracted, out_f)
+                            while True:
+                                chunk = extracted.read(64 * 1024)
+                                if not chunk:
+                                    break
+                                out_f.write(chunk)
                         tmp_bin.replace(target)
                     except Exception:
                         if tmp_bin.exists():
@@ -256,8 +342,25 @@ def _build_cloudflared_env(token: str | None = None) -> dict[str, str]:
     return env
 
 
+def _open_rotated_tunnel_log(log_path: Path):
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        if log_path.exists() and log_path.stat().st_size > 2 * 1024 * 1024:
+            rotated = log_path.with_name(log_path.name + ".1")
+            try:
+                log_path.replace(rotated)
+            except OSError:
+                pass
+        fh = log_path.open("a", encoding="utf-8", errors="replace")
+        fh.write(f"\n--- Tunnel start {time.strftime('%Y-%m-%d %H:%M:%S')} ---\n")
+        fh.flush()
+        return fh
+    except OSError:
+        return None
+
+
 class TunnelManager:
-    """Manages a child cloudflared process and exposes live HTTPS tunnel status."""
+    """Manages child cloudflared process with Job Object cleanup, reconnect, and log rotation."""
 
     def __init__(self, bin_dir: Path, local_port: int, binary_override: list[str] | None = None):
         self.bin_dir = Path(bin_dir)
@@ -269,21 +372,15 @@ class TunnelManager:
         self.error: str | None = None
         self.mode: str | None = None
         self.proc: subprocess.Popen | None = None
+        self._job_handle = None
         self._generation = 0
         self._recent_logs: deque[str] = deque(maxlen=15)
-
-        self_ref = weakref.ref(self)
-
-        def _cleanup_on_exit() -> None:
-            mgr = self_ref()
-            if mgr is not None:
-                mgr.stop()
-
-        atexit.register(_cleanup_on_exit)
+        self._binary_ready: bool = bool(self.binary_override) or (find_cloudflared(self.bin_dir) is not None)
+        _ACTIVE_MANAGERS.add(self)
 
     def snapshot(self) -> dict:
         with self.lock:
-            ready = bool(self.binary_override) or (find_cloudflared(self.bin_dir) is not None)
+            ready = bool(self.binary_override) or self._binary_ready
             return {
                 "status": self.status,
                 "public_url": self.public_url,
@@ -304,9 +401,10 @@ class TunnelManager:
                     "public_url": self.public_url,
                     "error": self.error,
                     "mode": self.mode,
-                    "binary_ready": bool(self.binary_override) or (find_cloudflared(self.bin_dir) is not None),
+                    "binary_ready": bool(self.binary_override) or self._binary_ready,
                     "logs": list(self._recent_logs)[-6:],
                 }
+            self._binary_ready = bool(self.binary_override) or (find_cloudflared(self.bin_dir) is not None)
             self._generation += 1
             gen = self._generation
             self.error = None
@@ -323,149 +421,200 @@ class TunnelManager:
         return self.snapshot()
 
     def _run_worker(self, gen: int, token: str | None, custom_url: str | None) -> None:
-        proc: subprocess.Popen | None = None
         log_path = self.bin_dir.parent / "tunnel.log"
-        try:
-            if self.binary_override:
-                cmd_prefix = list(self.binary_override)
-                proto_args: list[str] = []
-            else:
-                binary = find_cloudflared(self.bin_dir)
-                if binary is None:
-                    with self.lock:
-                        if gen != self._generation:
-                            return
-                        self.status = "downloading"
-                    binary = ensure_cloudflared(self.bin_dir)
-                cmd_prefix = [str(binary)]
-                proto = (os.environ.get("FAMDRIVE_TUNNEL_PROTOCOL") or "http2").strip().lower()
-                if proto not in ("http2", "quic", "auto"):
-                    proto = "http2"
-                proto_args = ["--protocol", proto]
+        backoffs = (3.0, 8.0, 15.0)
+        reconnect_attempt = 0
 
+        def _is_cancelled() -> bool:
             with self.lock:
-                if gen != self._generation:
-                    return
-                self.status = "starting"
+                return gen != self._generation
 
-            env = _build_cloudflared_env(token)
-            if token:
-                cmd = [*cmd_prefix, "tunnel", "--no-autoupdate", *proto_args, "run"]
-            else:
-                cmd = [
-                    *cmd_prefix,
-                    "tunnel",
-                    "--no-autoupdate",
-                    *proto_args,
-                    "--url",
-                    f"http://127.0.0.1:{self.local_port}",
-                ]
-
-            kwargs = {
-                "stdout": subprocess.PIPE,
-                "stderr": subprocess.STDOUT,
-                "text": True,
-                "encoding": "utf-8",
-                "errors": "replace",
-                "bufsize": 1,
-                "env": env,
-            }
-            if sys.platform == "win32":
-                kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-
-            for attempt in range(4):
-                try:
-                    proc = subprocess.Popen(cmd, **kwargs)
-                    break
-                except OSError as exc:
-                    winerr = getattr(exc, "winerror", None)
-                    if isinstance(exc, PermissionError) or winerr in (5, 32):
-                        if attempt < 3:
-                            time.sleep(0.5)
-                            continue
-                    raise
-
-            assert proc is not None
-            with self.lock:
-                if gen != self._generation:
-                    proc.terminate()
-                    return
-                self.proc = proc
-                if token:
-                    self.public_url = custom_url
-                    self.status = "running"
-
+        while True:
+            proc: subprocess.Popen | None = None
+            job = None
+            was_running = False
             try:
-                log_path.parent.mkdir(parents=True, exist_ok=True)
-                log_file = log_path.open("w", encoding="utf-8", errors="replace")
-            except OSError:
-                log_file = None
-
-            last_line = ""
-            last_err_line = ""
-            try:
-                if proc.stdout is not None:
-                    for line in proc.stdout:
-                        text = line.strip()
-                        if not text:
-                            continue
-                        last_line = text
-                        if _ERR_LINE_RE.search(text):
-                            last_err_line = text
+                if self.binary_override:
+                    cmd_prefix = list(self.binary_override)
+                    proto_args: list[str] = []
+                else:
+                    binary = find_cloudflared(self.bin_dir)
+                    if binary is None:
                         with self.lock:
-                            if gen == self._generation:
-                                self._recent_logs.append(text)
-                        if log_file is not None:
-                            try:
-                                log_file.write(text + "\n")
-                                log_file.flush()
-                            except OSError:
-                                pass
-                        if not token:
-                            match = TRYCLOUDFLARE_RE.search(text)
-                            if match:
-                                with self.lock:
-                                    if gen == self._generation:
-                                        self.public_url = match.group(0)
-                                        self.status = "running"
-            finally:
-                if log_file is not None:
-                    try:
-                        log_file.close()
-                    except OSError:
-                        pass
-                if proc.stdout is not None:
-                    try:
-                        proc.stdout.close()
-                    except OSError:
-                        pass
+                            if gen != self._generation:
+                                return
+                            self.status = "downloading"
+                        binary = ensure_cloudflared(self.bin_dir, cancel_check=_is_cancelled)
+                    else:
+                        local_bin = _local_binary_path(self.bin_dir)
+                        try:
+                            if binary.resolve() == local_bin.resolve():
+                                _, _, asset_name = cloudflared_download_url()
+                                _verify_sha256(binary, asset_name)
+                        except OSError:
+                            pass
+                    with self.lock:
+                        self._binary_ready = True
+                    cmd_prefix = [str(binary)]
+                    proto = (os.environ.get("FAMDRIVE_TUNNEL_PROTOCOL") or "http2").strip().lower()
+                    if proto not in ("http2", "quic", "auto"):
+                        proto = "http2"
+                    proto_args = ["--protocol", proto]
 
-            rc = proc.wait()
-            with self.lock:
-                if gen == self._generation:
-                    self.proc = None
+                with self.lock:
+                    if gen != self._generation:
+                        return
+                    self.status = "starting"
+
+                env = _build_cloudflared_env(token)
+                if token:
+                    cmd = [*cmd_prefix, "tunnel", "--no-autoupdate", *proto_args, "run"]
+                else:
+                    cmd = [
+                        *cmd_prefix,
+                        "tunnel",
+                        "--no-autoupdate",
+                        *proto_args,
+                        "--url",
+                        f"http://127.0.0.1:{self.local_port}",
+                    ]
+
+                kwargs = {
+                    "stdout": subprocess.PIPE,
+                    "stderr": subprocess.STDOUT,
+                    "text": True,
+                    "encoding": "utf-8",
+                    "errors": "replace",
+                    "bufsize": 1,
+                    "env": env,
+                }
+                if sys.platform == "win32":
+                    kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+                for attempt in range(4):
+                    try:
+                        proc = subprocess.Popen(cmd, **kwargs)
+                        break
+                    except OSError as exc:
+                        winerr = getattr(exc, "winerror", None)
+                        if isinstance(exc, PermissionError) or winerr in (5, 32):
+                            if attempt < 3:
+                                time.sleep(0.5)
+                                continue
+                        raise
+
+                assert proc is not None
+                job = _create_kill_on_close_job(proc)
+                with self.lock:
+                    if gen != self._generation:
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=2)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                        _close_job_handle(job)
+                        return
+                    self.proc = proc
+                    self._job_handle = job
+                    if token:
+                        self.public_url = custom_url
+                        self.status = "running"
+
+                log_file = _open_rotated_tunnel_log(log_path)
+                last_line = ""
+                last_err_line = ""
+                try:
+                    if proc.stdout is not None:
+                        for line in proc.stdout:
+                            text = line.strip()
+                            if not text:
+                                continue
+                            last_line = text
+                            if _ERR_LINE_RE.search(text):
+                                last_err_line = text
+                            with self.lock:
+                                if gen == self._generation:
+                                    self._recent_logs.append(text)
+                            if log_file is not None:
+                                try:
+                                    log_file.write(text + "\n")
+                                    log_file.flush()
+                                except OSError:
+                                    pass
+                            if not token:
+                                match = TRYCLOUDFLARE_RE.search(text)
+                                if match:
+                                    with self.lock:
+                                        if gen == self._generation:
+                                            self.public_url = match.group(0)
+                                            self.status = "running"
+                                            reconnect_attempt = 0
+                finally:
+                    if log_file is not None:
+                        try:
+                            log_file.close()
+                        except OSError:
+                            pass
+                    if proc.stdout is not None:
+                        try:
+                            proc.stdout.close()
+                        except OSError:
+                            pass
+
+                rc = proc.wait()
+                _close_job_handle(job)
+                with self.lock:
+                    if gen != self._generation:
+                        return
                     was_running = self.status == "running"
+                    self.proc = None
+                    self._job_handle = None
                     self.public_url = None
-                    self.status = "error"
-                    self.error = (
+                    err_msg = (
                         f"Tunnel closed unexpectedly (code {rc})"
                         if was_running
                         else (last_err_line or last_line or f"cloudflared exited with code {rc}")
                     )
-                    print(f"  [!] Tunnel stopped: {self.error}")
-        except Exception as exc:
-            if proc is not None:
-                try:
-                    proc.terminate()
-                except OSError:
-                    pass
-            with self.lock:
-                if gen == self._generation:
-                    self.proc = None
-                    self.public_url = None
-                    self.status = "error"
-                    self.error = str(exc)
-                    print(f"  [!] Tunnel error: {self.error}")
+
+                if was_running and reconnect_attempt < len(backoffs):
+                    delay = backoffs[reconnect_attempt]
+                    reconnect_attempt += 1
+                    with self.lock:
+                        if gen != self._generation:
+                            return
+                        self.status = "starting"
+                        self.error = None
+                        self._recent_logs.append(f"Connection dropped; reconnecting in {int(delay)}s...")
+                    time.sleep(delay)
+                    continue
+
+                with self.lock:
+                    if gen == self._generation:
+                        self.status = "error"
+                        self.error = err_msg
+                return
+
+            except Exception as exc:
+                if proc is not None:
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=2)
+                    except (OSError, subprocess.TimeoutExpired):
+                        pass
+                    if proc.stdout is not None:
+                        try:
+                            proc.stdout.close()
+                        except OSError:
+                            pass
+                _close_job_handle(job)
+                with self.lock:
+                    if gen == self._generation:
+                        self.proc = None
+                        self._job_handle = None
+                        self.public_url = None
+                        self.status = "error"
+                        self.error = str(exc)
+                return
 
     def wait_until_ready(self, timeout_s: float = 30.0) -> str | None:
         deadline = time.monotonic() + timeout_s
@@ -482,7 +631,9 @@ class TunnelManager:
         with self.lock:
             self._generation += 1
             proc = self.proc
+            job = self._job_handle
             self.proc = None
+            self._job_handle = None
             self.status = "stopped"
             self.public_url = None
             self.error = None
@@ -505,5 +656,5 @@ class TunnelManager:
                     proc.stdout.close()
                 except OSError:
                     pass
-
+        _close_job_handle(job)
         return self.snapshot()

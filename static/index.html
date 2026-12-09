@@ -97,7 +97,11 @@
       <div id="upload-banner" class="upload-banner hidden">
         <div class="row-between">
           <strong id="upload-status-text">Uploading...</strong>
-          <span id="upload-pct" class="muted small">0%</span>
+          <div class="row-gap">
+            <span id="upload-pct" class="muted small">0%</span>
+            <button id="btn-upload-pause" class="btn ghost small" type="button">Pause</button>
+            <button id="btn-upload-cancel" class="btn danger small" type="button">Cancel</button>
+          </div>
         </div>
         <progress id="upload-bar" class="progress-native" max="100" value="0"></progress>
       </div>

@@ -9,6 +9,7 @@ from .db import Database
 from .files import (
     DEFAULT_MIN_FREE_BYTES,
     check_free_disk_space,
+    invalidate_storage_cache,
     resolve_existing_path,
     resolve_safe_path,
     sanitize_name,
@@ -58,7 +59,9 @@ def create_share(
         passcode_hash = None
 
     if max_downloads is not None:
-        max_downloads = max(1, int(max_downloads))
+        max_downloads = int(max_downloads)
+        if max_downloads < 1:
+            raise ValueError("max_downloads must be at least 1")
 
     share_id = secrets.token_urlsafe(10)
     now = time.time()
@@ -91,6 +94,34 @@ def list_shares(db: Database) -> list[dict]:
 
 def delete_share(db: Database, share_id: str) -> bool:
     return db.execute("DELETE FROM shares WHERE id = ?", (share_id,)) > 0
+
+
+def update_share_paths_on_rename(db: Database, old_rel: str, new_rel: str) -> None:
+    """Keep share targets in sync when a shared file or folder is renamed or moved."""
+    old_clean = old_rel.replace("\\", "/").strip("/")
+    new_clean = new_rel.replace("\\", "/").strip("/")
+    if not old_clean or old_clean == new_clean:
+        return
+    with db.transaction() as conn:
+        rows = conn.execute(
+            "SELECT id, target_path FROM shares WHERE target_path = ? OR target_path LIKE ?",
+            (old_clean, old_clean + "/%"),
+        ).fetchall()
+        for row in rows:
+            tp = row["target_path"]
+            updated = new_clean if tp == old_clean else (new_clean + tp[len(old_clean):])
+            conn.execute("UPDATE shares SET target_path = ? WHERE id = ?", (updated, row["id"]))
+
+
+def delete_shares_for_path(db: Database, rel_path: str) -> None:
+    """Remove shares pointing to a deleted file or inside a deleted folder."""
+    clean = rel_path.replace("\\", "/").strip("/")
+    if not clean:
+        return
+    db.execute(
+        "DELETE FROM shares WHERE target_path = ? OR target_path LIKE ?",
+        (clean, clean + "/%"),
+    )
 
 
 def get_public_share_meta(db: Database, storage_dir: Path, share_id: str) -> dict | None:
@@ -164,6 +195,12 @@ def authorize_download(db: Database, storage_dir: Path, share_id: str, passcode:
     target = resolve_existing_path(storage_dir, row["target_path"])
     if not target.exists() or not target.is_file():
         raise ShareError(404, "Shared file no longer exists")
+    # Quick header sanity check for compressed targets before consuming burn count
+    if compress.is_fmc_path(target):
+        try:
+            compress.read_fmc_header(target)
+        except ValueError as exc:
+            raise ShareError(500, f"Shared file is corrupted: {exc}") from exc
 
     with db.lock:
         cur = db.conn.execute(
@@ -197,6 +234,7 @@ def validate_drop_access(db: Database, storage_dir: Path, share_id: str, passcod
 
 def save_drop_upload_from_file(
     db: Database,
+    storage_dir: Path,
     target_dir: Path,
     share_id: str,
     filename: str,
@@ -205,19 +243,15 @@ def save_drop_upload_from_file(
     compress_enabled: bool = True,
     min_free_bytes: int = DEFAULT_MIN_FREE_BYTES,
 ) -> dict:
-    """Validate filename & disk space BEFORE consuming quota, then commit upload in O(1) RAM."""
+    """Validate & save uploaded file FIRST, then consume quota atomically (never burns quota on failure)."""
     clean_name = sanitize_name(filename)
     check_free_disk_space(target_dir, total_size, min_free_bytes)
 
-    with db.lock:
-        cur = db.conn.execute(
-            "UPDATE shares SET download_count = download_count + 1 "
-            "WHERE id = ? AND (max_downloads IS NULL OR download_count < max_downloads)",
-            (share_id,),
-        )
-        db.conn.commit()
-        if cur.rowcount != 1:
-            raise ShareError(410, "Upload limit reached")
+    row = db.fetchone("SELECT max_downloads, download_count FROM shares WHERE id = ?", (share_id,))
+    if row is None:
+        raise ShareError(404, "Share link not found")
+    if row["max_downloads"] is not None and row["download_count"] >= row["max_downloads"]:
+        raise ShareError(410, "Upload limit reached")
 
     dst = compress.write_maybe_compressed_from_file(
         target_dir,
@@ -227,27 +261,6 @@ def save_drop_upload_from_file(
         enabled=compress_enabled,
         min_free_bytes=min_free_bytes,
     )
-    return {"saved_as": compress.logical_name(dst), "size": total_size}
-
-
-def save_drop_upload(
-    db: Database,
-    storage_dir: Path,
-    share_id: str,
-    passcode: str | None,
-    filename: str,
-    raw_bytes: bytes,
-    compress_enabled: bool = True,
-    *,
-    already_validated: bool = False,
-) -> dict:
-    target_dir = (
-        precheck_drop_share(db, storage_dir, share_id)[1]
-        if already_validated
-        else validate_drop_access(db, storage_dir, share_id, passcode)
-    )
-    clean_name = sanitize_name(filename)
-    check_free_disk_space(target_dir, len(raw_bytes))
 
     with db.lock:
         cur = db.conn.execute(
@@ -257,7 +270,11 @@ def save_drop_upload(
         )
         db.conn.commit()
         if cur.rowcount != 1:
+            try:
+                dst.unlink()
+            except OSError:
+                pass
             raise ShareError(410, "Upload limit reached")
 
-    dst = compress.write_maybe_compressed(target_dir, clean_name, raw_bytes, enabled=compress_enabled)
-    return {"saved_as": compress.logical_name(dst), "size": len(raw_bytes)}
+    invalidate_storage_cache(storage_dir)
+    return {"saved_as": compress.logical_name(dst), "size": total_size}

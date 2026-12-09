@@ -74,7 +74,6 @@ async function boot() {
 
   const hashTab = window.location.hash.replace("#", "");
   const initialTab = ["files", "gallery", "drop", "shares", "vault"].includes(hashTab) ? hashTab : "files";
-  await refreshStorage();
   await refreshCompressionStatus();
   switchTab(initialTab);
 }
@@ -150,8 +149,9 @@ function switchTab(tab) {
   if (tab === "files") loadFiles(state.currentPath);
   if (tab === "gallery") loadGallery();
   if (tab === "drop") {
-    if (!pairQrLoaded) loadPairQr();
-    refreshTunnelStatus();
+    refreshTunnelStatus().then(() => {
+      if (!pairQrLoaded) loadPairQr();
+    });
   }
   if (tab === "shares") loadShares();
   if (tab === "vault") loadVault();
@@ -161,8 +161,8 @@ document.querySelectorAll(".nav-btn").forEach((btn) => {
   btn.addEventListener("click", () => switchTab(btn.dataset.tab));
 });
 
-async function refreshStorage() {
-  const s = await api("/api/storage");
+function renderStorageStats(s) {
+  if (!s) return;
   const total = Math.max(s.disk_total_bytes, 1);
   const diskUsedPct = Math.min(100, Math.round(((total - s.disk_free_bytes) / total) * 100));
   $("storage-label").textContent = `${fmtBytes(s.used_bytes)} in drive`;
@@ -177,10 +177,15 @@ async function refreshStorage() {
   }
 }
 
+async function refreshStorage() {
+  renderStorageStats(await api("/api/storage"));
+}
+
 async function refreshCompressionStatus() {
   const c = await api("/api/compression/status");
   $("compress-toggle").checked = c.enabled;
   $("compress-engine").textContent = c.engine;
+  renderStorageStats(c.stats);
 }
 
 $("compress-toggle").addEventListener("change", async (e) => {
@@ -346,57 +351,170 @@ $("btn-folder-drop").addEventListener("click", () => {
   openShareModal("drop", state.currentPath, state.currentPath || "Home Folder");
 });
 
+const uploadCtrl = {
+  running: false,
+  paused: false,
+  cancelled: false,
+  activeUploadId: null,
+  abortController: null,
+  resumeWaiter: null,
+  queue: [],
+};
+
+function _waitUntilUnpaused() {
+  if (!uploadCtrl.paused || uploadCtrl.cancelled) return Promise.resolve();
+  return new Promise((resolve) => {
+    uploadCtrl.resumeWaiter = resolve;
+  });
+}
+
+$("btn-upload-pause").addEventListener("click", () => {
+  if (!uploadCtrl.running) return;
+  if (!uploadCtrl.paused) {
+    uploadCtrl.paused = true;
+    $("btn-upload-pause").textContent = "Resume";
+    $("upload-status-text").textContent = "Paused — click Resume to continue";
+    if (uploadCtrl.abortController) uploadCtrl.abortController.abort();
+  } else {
+    uploadCtrl.paused = false;
+    $("btn-upload-pause").textContent = "Pause";
+    if (uploadCtrl.resumeWaiter) {
+      const fn = uploadCtrl.resumeWaiter;
+      uploadCtrl.resumeWaiter = null;
+      fn();
+    }
+  }
+});
+
+$("btn-upload-cancel").addEventListener("click", async () => {
+  if (!uploadCtrl.running) return;
+  uploadCtrl.cancelled = true;
+  uploadCtrl.paused = false;
+  uploadCtrl.queue.length = 0;
+  if (uploadCtrl.abortController) uploadCtrl.abortController.abort();
+  if (uploadCtrl.resumeWaiter) {
+    const fn = uploadCtrl.resumeWaiter;
+    uploadCtrl.resumeWaiter = null;
+    fn();
+  }
+  const uid = uploadCtrl.activeUploadId;
+  if (uid) {
+    await api(`/api/upload/${encodeURIComponent(uid)}`, { method: "DELETE" }).catch(() => {});
+  }
+  showToast("Upload cancelled and temp chunks cleared");
+});
+
 async function uploadChunkWithRetry(uploadId, index, blob, attempts = 3) {
   for (let i = 0; i < attempts; i++) {
-    const res = await fetch(`/api/upload/chunk/${uploadId}/${index}`, {
-      method: "PUT",
-      headers: { "X-FamDrive-CSRF": "1" },
-      body: blob,
-    });
+    await _waitUntilUnpaused();
+    if (uploadCtrl.cancelled) throw new Error("Upload cancelled");
+
+    uploadCtrl.abortController = new AbortController();
+    let res;
+    try {
+      res = await fetch(`/api/upload/chunk/${uploadId}/${index}`, {
+        method: "PUT",
+        headers: { "X-FamDrive-CSRF": "1" },
+        body: blob,
+        signal: uploadCtrl.abortController.signal,
+      });
+    } catch (err) {
+      if (err && err.name === "AbortError") {
+        if (uploadCtrl.cancelled) throw new Error("Upload cancelled");
+        if (uploadCtrl.paused) {
+          i--;
+          continue;
+        }
+      }
+      if (i === attempts - 1) throw err;
+      await new Promise((r) => setTimeout(r, 400 * (i + 1)));
+      continue;
+    }
+
     if (res.ok) return;
+    if (res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429) {
+      const data = await res.json().catch(() => ({}));
+      throw new Error(data.detail || `Chunk ${index} rejected (${res.status})`);
+    }
     await new Promise((r) => setTimeout(r, 400 * (i + 1)));
   }
   throw new Error(`Chunk ${index} failed after ${attempts} attempts`);
 }
 
 async function uploadFilesChunked(fileList, folder = state.currentPath) {
-  const files = Array.from(fileList || []);
-  if (!files.length) return;
+  const picked = Array.from(fileList || []);
+  if (!picked.length) return;
+  for (const f of picked) uploadCtrl.queue.push({ file: f, folder });
+  if (uploadCtrl.running) {
+    showToast(`Added ${picked.length} file(s) to upload queue`);
+    return;
+  }
+
+  uploadCtrl.running = true;
+  uploadCtrl.paused = false;
+  uploadCtrl.cancelled = false;
+  $("btn-upload-pause").textContent = "Pause";
+  $("btn-upload-pause").classList.remove("hidden");
+  $("btn-upload-cancel").classList.remove("hidden");
   const banner = $("upload-banner");
   banner.classList.remove("hidden");
 
+  let uploadedCount = 0;
   try {
-    for (let fIdx = 0; fIdx < files.length; fIdx++) {
-      const file = files[fIdx];
+    while (uploadCtrl.queue.length > 0) {
+      await _waitUntilUnpaused();
+      if (uploadCtrl.cancelled) break;
+      const { file, folder: targetFolder } = uploadCtrl.queue.shift();
+      const totalRemaining = uploadCtrl.queue.length + 1;
+
       const init = await api("/api/upload/init", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ folder, filename: file.name, total_size: file.size }),
+        body: JSON.stringify({ folder: targetFolder, filename: file.name, total_size: file.size }),
       });
+      uploadCtrl.activeUploadId = init.upload_id;
       const doneSet = new Set(init.uploaded_chunks || []);
       const totalChunks = init.total_chunks;
 
       for (let idx = 0; idx < totalChunks; idx++) {
+        await _waitUntilUnpaused();
+        if (uploadCtrl.cancelled) break;
         if (!doneSet.has(idx)) {
           const start = idx * init.chunk_size;
           const end = Math.min(file.size, start + init.chunk_size);
           await uploadChunkWithRetry(init.upload_id, idx, file.slice(start, end));
         }
         const pct = totalChunks ? Math.round(((idx + 1) / totalChunks) * 100) : 100;
-        $("upload-status-text").textContent = `Uploading ${file.name} (${fIdx + 1}/${files.length})`;
+        if (!uploadCtrl.paused) {
+          $("upload-status-text").textContent = `Uploading ${file.name} (${uploadedCount + 1}/${uploadedCount + totalRemaining})`;
+        }
         $("upload-pct").textContent = `${pct}%`;
         $("upload-bar").value = pct;
       }
+
+      if (uploadCtrl.cancelled) break;
       await api(`/api/upload/complete/${init.upload_id}`, { method: "POST" });
+      uploadCtrl.activeUploadId = null;
+      uploadedCount += 1;
     }
-    showToast(`Uploaded ${files.length} file(s)!`);
+
+    if (!uploadCtrl.cancelled && uploadedCount > 0) {
+      showToast(`Uploaded ${uploadedCount} file(s)!`);
+    }
     await refreshStorage();
     if (state.activeTab === "files") loadFiles(state.currentPath);
     if (state.activeTab === "gallery") loadGallery();
   } catch (err) {
-    showToast(err.message);
+    if (!uploadCtrl.cancelled) showToast(err.message);
   } finally {
-    setTimeout(() => banner.classList.add("hidden"), 900);
+    uploadCtrl.running = false;
+    uploadCtrl.paused = false;
+    uploadCtrl.activeUploadId = null;
+    uploadCtrl.abortController = null;
+    uploadCtrl.resumeWaiter = null;
+    setTimeout(() => {
+      if (!uploadCtrl.running) banner.classList.add("hidden");
+    }, uploadCtrl.cancelled ? 200 : 900);
   }
 }
 
@@ -541,7 +659,8 @@ async function refreshTunnelStatus() {
     urlBox.classList.add("hidden");
   }
 
-  if (snap.status === "running" && lastTunnelStatus !== "running") {
+  const transitionedRunning = (snap.status === "running") !== (lastTunnelStatus === "running");
+  if (transitionedRunning) {
     await loadPairQr();
   }
   lastTunnelStatus = snap.status;
@@ -799,15 +918,31 @@ $("btn-vault-lock").addEventListener("click", async () => {
 
 $("btn-vault-upload").addEventListener("click", () => $("vault-file-input").click());
 $("vault-file-input").addEventListener("change", async (e) => {
-  const files = Array.from(e.target.files || []);
-  for (const file of files) {
-    const fd = new FormData();
-    fd.append("file", file);
-    await api("/api/vault/upload", { method: "POST", body: fd });
-  }
+  const picked = Array.from(e.target.files || []);
   e.target.value = "";
-  showToast(`Encrypted ${files.length} file(s) into Vault`);
-  loadVault();
+  if (!picked.length) return;
+  const banner = $("upload-banner");
+  $("btn-upload-pause").classList.add("hidden");
+  $("btn-upload-cancel").classList.add("hidden");
+  banner.classList.remove("hidden");
+  try {
+    for (let i = 0; i < picked.length; i++) {
+      const file = picked[i];
+      $("upload-status-text").textContent = `Encrypting ${file.name} (${i + 1}/${picked.length})...`;
+      $("upload-pct").textContent = "";
+      $("upload-bar").value = Math.round((i / picked.length) * 100);
+      const fd = new FormData();
+      fd.append("file", file);
+      await api("/api/vault/upload", { method: "POST", body: fd });
+      $("upload-bar").value = Math.round(((i + 1) / picked.length) * 100);
+    }
+    showToast(`Encrypted ${picked.length} file(s) into Vault`);
+    loadVault();
+  } catch (err) {
+    showToast(err.message + (err.status === 413 ? " (100 MB per-file Vault limit)" : ""));
+  } finally {
+    setTimeout(() => banner.classList.add("hidden"), 600);
+  }
 });
 
 boot();

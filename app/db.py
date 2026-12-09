@@ -1,4 +1,5 @@
-"""Lightweight thread-safe SQLite wrapper for FamDrive."""
+"""Lightweight thread-safe SQLite wrapper with WAL, busy_timeout, and atomic transactions."""
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import sqlite3
@@ -46,7 +47,7 @@ CREATE TABLE IF NOT EXISTS vault_items (
 
 
 class Database:
-    """Thread-safe SQLite connection manager using WAL mode."""
+    """Thread-safe SQLite connection manager using WAL mode and explicit transactions."""
 
     def __init__(self, db_path: Path):
         self.db_path = Path(db_path)
@@ -59,16 +60,38 @@ class Database:
                 pass
         self.conn.row_factory = sqlite3.Row
         with self.lock:
+            self.conn.execute("PRAGMA busy_timeout=15000;")
             self.conn.execute("PRAGMA journal_mode=WAL;")
             self.conn.execute("PRAGMA secure_delete=ON;")
             self.conn.executescript(SCHEMA)
             self.conn.commit()
 
+    @contextmanager
+    def transaction(self):
+        """Run a multi-statement DB unit atomically with rollback on any error."""
+        with self.lock:
+            try:
+                yield self.conn
+                self.conn.commit()
+            except Exception:
+                try:
+                    self.conn.rollback()
+                except sqlite3.Error:
+                    pass
+                raise
+
     def execute(self, sql: str, params: tuple = ()) -> int:
         with self.lock:
-            cur = self.conn.execute(sql, params)
-            self.conn.commit()
-            return cur.rowcount
+            try:
+                cur = self.conn.execute(sql, params)
+                self.conn.commit()
+                return cur.rowcount
+            except Exception:
+                try:
+                    self.conn.rollback()
+                except sqlite3.Error:
+                    pass
+                raise
 
     def fetchone(self, sql: str, params: tuple = ()):
         with self.lock:
@@ -92,6 +115,17 @@ class Database:
             (key, value),
         )
 
+    def checkpoint(self) -> None:
+        with self.lock:
+            try:
+                self.conn.execute("PRAGMA wal_checkpoint(PASSIVE);")
+            except sqlite3.Error:
+                pass
+
     def close(self) -> None:
         with self.lock:
+            try:
+                self.conn.execute("PRAGMA wal_checkpoint(PASSIVE);")
+            except sqlite3.Error:
+                pass
             self.conn.close()

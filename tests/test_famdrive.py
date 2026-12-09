@@ -14,7 +14,7 @@ from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from app import auth, tunnel
+from app import auth, files, fs_utils, qr, tunnel
 from app.main import create_app
 
 
@@ -826,6 +826,103 @@ class FamDriveTests(unittest.TestCase):
             ).status_code,
             429,
         )
+
+    def test_qr_viewbox_upload_cancel_and_quality_attributes(self):
+        # 1. Tunnel QR SVG must use responsive viewBox (omitsize=True, border=4) with zero fixed px clipping
+        long_tunnel_url = "https://absolutely-sat-institutional-cancelled.trycloudflare.com/pair/AbCdEf1234567890_XyZ1234"
+        svg = qr.make_qr_svg(long_tunnel_url, scale=6)
+        self.assertIn('viewBox="0 0 ', svg)
+        self.assertNotIn('width="', svg)
+        self.assertNotIn('height="', svg)
+        self.assertIsInstance(qr.make_qr_terminal(long_tunnel_url), str)
+
+        # 2. Health endpoint works unauthenticated
+        h = self.client.get("/health")
+        self.assertEqual(h.status_code, 200)
+        self.assertEqual(h.json()["status"], "ok")
+        self.assertEqual(self.client.get("/api/health").status_code, 200)
+
+        self._setup_and_login()
+
+        # 3. Windows illegal chars < > " | ? * rejected cleanly with 400 (never WinError 123 500)
+        for bad_name in ("bad<file>.txt", 'quote"name.txt', "pipe|file.txt", "wild*?.txt"):
+            with self.assertRaises(ValueError):
+                fs_utils.sanitize_name(bad_name)
+
+        # 4. Upload lifecycle: init -> partial chunk -> GET status -> GET list -> logout/relogin resume -> DELETE cancel
+        chunk_sz = self.app.state.cfg.chunk_size
+        payload = b"Z" * (chunk_sz + 100)
+        init = self.client.post(
+            "/api/upload/init",
+            json={"folder": "", "filename": "movie.bin", "total_size": len(payload)},
+        ).json()
+        uid = init["upload_id"]
+        self.assertEqual(self.client.put(f"/api/upload/chunk/{uid}/0", content=payload[:chunk_sz]).status_code, 200)
+
+        st = self.client.get(f"/api/upload/{uid}")
+        self.assertEqual(st.status_code, 200)
+        self.assertEqual(st.json()["uploaded_chunks"], [0])
+        lst = self.client.get("/api/uploads").json()["uploads"]
+        self.assertEqual(len(lst), 1)
+
+        # Cross-session resume after logout + re-login preserves uploaded chunk 0
+        self.client.post("/api/auth/logout")
+        self.assertEqual(self.client.post("/api/auth/login", json={"password": "my-secret-password"}).status_code, 200)
+        resumed = self.client.post(
+            "/api/upload/init",
+            json={"folder": "", "filename": "movie.bin", "total_size": len(payload)},
+        ).json()
+        self.assertEqual(resumed["upload_id"], uid)
+        self.assertEqual(resumed["uploaded_chunks"], [0])
+
+        # Cancel upload deletes temp job_dir and frees pending quota
+        cancelled = self.client.delete(f"/api/upload/{uid}")
+        self.assertEqual(cancelled.status_code, 200)
+        self.assertTrue(cancelled.json()["cancelled"])
+        self.assertFalse((self.base / "data" / "uploads" / uid).exists())
+        self.assertEqual(self.client.get(f"/api/upload/{uid}").status_code, 404)
+
+        # 5. Stale top-level .famtmp files are pruned on _prune_stale_uploads(force_tmp=True)
+        leaked = self.base / "data" / "uploads" / ".mp_leaked.famtmp"
+        leaked.write_bytes(b"stale-multipart-garbage")
+        files._prune_stale_uploads(self.base / "data" / "uploads", force_tmp=True)
+        self.assertFalse(leaked.exists())
+
+        # 6. RateLimiter.release_slot preserves failure history
+        rl = auth.RateLimiter(max_failures=3, window_seconds=60.0)
+        rl.record_failure("ip1")
+        self.assertTrue(rl.try_acquire("ip1"))
+        rl.release_slot("ip1")
+        self.assertEqual(len(rl._failures["ip1"]), 1)
+
+        # 7. Share validation, no-burn on invalid filename, Cache-Control: no-store on /pair, & rename sync
+        self.client.post("/api/folders", json={"parent": "", "name": "SyncDir"})
+        self.client.post(
+            "/api/upload/simple",
+            data={"folder": "SyncDir"},
+            files={"file": ("doc.txt", b"hello-sync", "text/plain")},
+        )
+        self.assertEqual(
+            self.client.post(
+                "/api/shares",
+                json={"kind": "download", "target_path": "SyncDir/doc.txt", "max_downloads": 0},
+            ).status_code,
+            400,
+        )
+        sh = self.client.post(
+            "/api/shares",
+            json={"kind": "download", "target_path": "SyncDir/doc.txt", "label": "Synced"},
+        ).json()
+        self.assertEqual(
+            self.client.post("/api/files/rename", json={"path": "SyncDir/doc.txt", "new_name": "doc2.txt"}).status_code,
+            200,
+        )
+        updated_shares = {s["id"]: s for s in self.client.get("/api/shares").json()["shares"]}
+        self.assertEqual(updated_shares[sh["id"]]["target_path"], "SyncDir/doc2.txt")
+
+        pair_tok = self.client.post("/api/auth/pair-token").json()["token"]
+        pair_page = TestClient(self.app).get(f"/pair/{pair_tok}")
+        self.assertIn("no-store", pair_page.headers.get("cache-control", ""))
 
 
 if __name__ == "__main__":

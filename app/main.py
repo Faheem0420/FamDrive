@@ -1,4 +1,4 @@
-"""FastAPI application wiring auth, CSRF, rate limiting, streaming uploads, Range streaming, shares, and Vault."""
+"""FastAPI application wiring auth, CSRF, rate limiting, streaming uploads/downloads, shares, and Vault."""
 from contextlib import asynccontextmanager
 import hmac
 import html
@@ -6,11 +6,10 @@ import os
 from pathlib import Path
 import re
 import secrets
-import socket
 import tempfile
 from urllib.parse import quote, urlparse
 
-from fastapi import Depends, FastAPI, Form, HTTPException, Query, Request, Response
+from fastapi import APIRouter, Depends, FastAPI, Form, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -19,16 +18,15 @@ from starlette.concurrency import run_in_threadpool
 
 from . import auth, compress, files, qr, shares
 from .auth import RateLimiter
-from .config import AppConfig, detect_lan_ip
+from .config import AppConfig, detect_lan_ip, get_local_ipv4_addrs
 from .db import Database
+from .logging_setup import close_logging, configure_logging
 from .shares import ShareError
 from .tunnel import TunnelManager, validate_custom_url
 from .vault import VaultError, VaultManager
 
 SESSION_COOKIE = "famdrive_session"
 PAIR_CSRF_COOKIE = "famdrive_pair_csrf"
-MAX_DROP_BYTES = 100 * 1024 * 1024
-MAX_VAULT_BYTES = 100 * 1024 * 1024
 MAX_MULTIPART_OVERHEAD = 512 * 1024
 LOOPBACK_HOST_RE = re.compile(r"^(localhost|127\.0\.0\.1|\[::1\])(:\d{1,5})?$", re.IGNORECASE)
 ACTIVE_INLINE_MIMES = {
@@ -122,18 +120,28 @@ def _content_disposition(filename: str, as_attachment: bool) -> str:
     return f'{disp_type}; filename="{ascii_fallback}"; filename*=UTF-8\'\'{utf8_quoted}'
 
 
+def _append_bytes(path: Path, data: bytes) -> None:
+    with path.open("ab") as fh:
+        fh.write(data)
+
+
 async def _stream_multipart_upload(
     request: Request,
     tmp_dir: Path,
     max_file_bytes: int,
+    min_free_bytes: int = 1024 * 1024 * 1024,
     max_fields: int = 8,
 ) -> tuple[dict[str, str], str, Path, int]:
-    """Stream multipart/form-data to disk in O(1) RAM with hard byte caps."""
+    """Stream multipart/form-data to disk in O(1) RAM with threadpool I/O and BaseException cleanup."""
     max_raw_bytes = max_file_bytes + MAX_MULTIPART_OVERHEAD
     cl = request.headers.get("content-length")
     if cl is not None:
         if not cl.strip().isdigit() or int(cl.strip()) > max_raw_bytes:
             raise HTTPException(status_code=413, detail=f"File exceeds {max_file_bytes // (1024 * 1024)} MB limit")
+        try:
+            files.check_free_disk_space(tmp_dir, int(cl.strip()), min_free_bytes)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
 
     ctype_raw = request.headers.get("content-type", "")
     ctype, params = parse_options_header(ctype_raw)
@@ -151,6 +159,7 @@ async def _stream_multipart_upload(
     saw_file_part = False
     too_large_error: str | None = None
     parse_error: str | None = None
+    write_buf = bytearray()
 
     part_state: dict = {
         "headers": {},
@@ -159,7 +168,6 @@ async def _stream_multipart_upload(
         "is_file": False,
         "field_name": "",
         "text_buf": bytearray(),
-        "file_handle": None,
         "part_count": 0,
     }
 
@@ -175,7 +183,6 @@ async def _stream_multipart_upload(
         part_state["is_file"] = False
         part_state["field_name"] = ""
         part_state["text_buf"].clear()
-        part_state["file_handle"] = None
 
     def on_header_field(data: bytes, start: int, end: int):
         if len(part_state["h_name"]) < 256:
@@ -203,7 +210,6 @@ async def _stream_multipart_upload(
             saw_file_part = True
             part_state["is_file"] = True
             uploaded_filename = fname_bytes.decode("utf-8", errors="replace") or "upload.bin"
-            part_state["file_handle"] = tmp_path.open("wb")
 
     def on_part_data(data: bytes, start: int, end: int):
         nonlocal file_size, too_large_error
@@ -212,20 +218,14 @@ async def _stream_multipart_upload(
             if file_size + len(chunk) > max_file_bytes:
                 too_large_error = f"File exceeds {max_file_bytes // (1024 * 1024)} MB limit"
                 return
-            fh = part_state["file_handle"]
-            if fh is not None:
-                fh.write(chunk)
-                file_size += len(chunk)
+            write_buf.extend(chunk)
+            file_size += len(chunk)
         else:
             if len(part_state["text_buf"]) + len(chunk) <= 4096:
                 part_state["text_buf"].extend(chunk)
 
     def on_part_end():
-        fh = part_state["file_handle"]
-        if fh is not None:
-            fh.close()
-            part_state["file_handle"] = None
-        elif part_state["field_name"]:
+        if not part_state["is_file"] and part_state["field_name"]:
             fields[part_state["field_name"]] = bytes(part_state["text_buf"]).decode("utf-8", errors="replace")
 
     callbacks = {
@@ -254,28 +254,43 @@ async def _stream_multipart_upload(
                 raise HTTPException(status_code=413, detail=too_large_error)
             if parse_error:
                 raise HTTPException(status_code=400, detail=parse_error)
+            if len(write_buf) >= 256 * 1024:
+                flush_bytes = bytes(write_buf)
+                write_buf.clear()
+                await run_in_threadpool(_append_bytes, tmp_path, flush_bytes)
         parser.finalize()
         if too_large_error:
             raise HTTPException(status_code=413, detail=too_large_error)
+        if write_buf:
+            flush_bytes = bytes(write_buf)
+            write_buf.clear()
+            await run_in_threadpool(_append_bytes, tmp_path, flush_bytes)
         if not saw_file_part:
             raise HTTPException(status_code=400, detail="Missing uploaded file field")
         return fields, uploaded_filename or "upload.bin", tmp_path, file_size
     except HTTPException:
-        if part_state["file_handle"] is not None:
-            part_state["file_handle"].close()
         if tmp_path.exists():
-            tmp_path.unlink()
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
         raise
-    except Exception as exc:
-        if part_state["file_handle"] is not None:
-            part_state["file_handle"].close()
+    except BaseException as exc:
         if tmp_path.exists():
-            tmp_path.unlink()
-        raise HTTPException(status_code=400, detail="Malformed multipart upload") from exc
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        if isinstance(exc, Exception):
+            raise HTTPException(status_code=400, detail="Malformed multipart upload") from exc
+        raise
 
 
-def create_app(base_dir: Path | None = None, *, testing: bool = False) -> FastAPI:
-    cfg = AppConfig.from_base_dir(base_dir)
+def create_app(
+    base_dir: Path | None = None, *, port: int | None = None, testing: bool = False
+) -> FastAPI:
+    cfg = AppConfig.from_base_dir(base_dir, port=port)
+    logger = configure_logging(cfg.data_dir)
     db = Database(cfg.db_path)
     vault = VaultManager(db, cfg.vault_dir, idle_seconds=cfg.vault_idle_seconds)
     tunnel = TunnelManager(cfg.data_dir / "bin", cfg.port)
@@ -291,16 +306,22 @@ def create_app(base_dir: Path | None = None, *, testing: bool = False) -> FastAP
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        files.startup_cleanup(
+            cfg.storage_dir, cfg.vault_dir, cfg.uploads_dir, cfg.thumbs_dir, max_thumbs=cfg.max_thumbs
+        )
+        logger.info("FamDrive started (port=%s, testing=%s)", cfg.port, testing)
         try:
             yield
         finally:
             tunnel.stop()
             vault.lock_all()
             db.close()
+            logger.info("FamDrive stopped cleanly")
+            close_logging(cfg.data_dir)
 
     app = FastAPI(
         title="FamDrive",
-        version="1.2.0",
+        version="1.3.0",
         lifespan=lifespan,
         docs_url=None,
         redoc_url=None,
@@ -318,7 +339,7 @@ def create_app(base_dir: Path | None = None, *, testing: bool = False) -> FastAP
         host = request.client.host if request.client else ""
         if (
             host in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
-            and tunnel.snapshot()["status"] == "running"
+            and tunnel.status == "running"
             and request.headers.get("x-forwarded-proto") == "https"
         ):
             return True
@@ -328,17 +349,11 @@ def create_app(base_dir: Path | None = None, *, testing: bool = False) -> FastAP
         allowed = {"127.0.0.1", "localhost", "::1"}
         if testing:
             allowed.add("testserver")
+        allowed.update(get_local_ipv4_addrs())
         lan_ip = detect_lan_ip()
         if lan_ip:
             allowed.add(lan_ip.lower())
-        try:
-            for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
-                addr = info[4][0]
-                if addr:
-                    allowed.add(addr.lower())
-        except OSError:
-            pass
-        pub_url = tunnel.snapshot().get("public_url") or os.environ.get("FAMDRIVE_PUBLIC_URL") or ""
+        pub_url = tunnel.public_url or os.environ.get("FAMDRIVE_PUBLIC_URL") or ""
         if pub_url:
             try:
                 parsed = urlparse(pub_url)
@@ -351,8 +366,7 @@ def create_app(base_dir: Path | None = None, *, testing: bool = False) -> FastAP
     def _is_allowed_host(host_header: str | None) -> bool:
         if not host_header:
             return testing
-        hostname = _extract_hostname(host_header)
-        return hostname in _allowed_hostnames()
+        return _extract_hostname(host_header) in _allowed_hostnames()
 
     def _apply_security_headers(request: Request, response: Response) -> None:
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
@@ -379,6 +393,7 @@ def create_app(base_dir: Path | None = None, *, testing: bool = False) -> FastAP
         try:
             response = await call_next(request)
         except Exception:
+            logger.exception("Unhandled error handling %s %s", request.method, request.url.path)
             response = JSONResponse({"detail": "Internal server error"}, status_code=500)
         _apply_security_headers(request, response)
         return response
@@ -401,7 +416,11 @@ def create_app(base_dir: Path | None = None, *, testing: bool = False) -> FastAP
         if request.client is None:
             return False
         client_host = request.client.host
-        allowed_clients = ("127.0.0.1", "::1", "::ffff:127.0.0.1", "testclient") if testing else ("127.0.0.1", "::1", "::ffff:127.0.0.1")
+        allowed_clients = (
+            ("127.0.0.1", "::1", "::ffff:127.0.0.1", "testclient")
+            if testing
+            else ("127.0.0.1", "::1", "::ffff:127.0.0.1")
+        )
         if client_host not in allowed_clients:
             return False
         for hdr in (
@@ -427,13 +446,12 @@ def create_app(base_dir: Path | None = None, *, testing: bool = False) -> FastAP
         if request.client is None:
             return "unknown"
         raw_ip = auth.normalize_ip(request.client.host)
-        snap = tunnel.snapshot()
-        pub_url = snap.get("public_url") or ""
+        pub_url = tunnel.public_url or ""
         pub_host = _extract_hostname(urlparse(pub_url).netloc) if pub_url else ""
         req_host = _extract_hostname(request.headers.get("host", ""))
         if (
             raw_ip in ("127.0.0.1", "::1")
-            and snap["status"] == "running"
+            and tunnel.status == "running"
             and pub_host
             and req_host == pub_host
             and request.headers.get("cf-ray")
@@ -465,14 +483,24 @@ def create_app(base_dir: Path | None = None, *, testing: bool = False) -> FastAP
             raise HTTPException(status_code=404, detail=str(exc))
         except FileExistsError as exc:
             raise HTTPException(status_code=409, detail=str(exc))
+        except OSError as exc:
+            if getattr(exc, "winerror", None) == 32:
+                raise HTTPException(status_code=409, detail="File is currently in use by another program")
+            logger.exception("File I/O error")
+            raise HTTPException(status_code=500, detail="File operation failed")
 
     def resolve_base_url(_request: Request) -> str:
         snap = tunnel.snapshot()
         if snap["public_url"]:
             return snap["public_url"]
-        env_pub = validate_custom_url(os.environ.get("FAMDRIVE_PUBLIC_URL"))
-        if env_pub:
-            return env_pub
+        raw_env_pub = os.environ.get("FAMDRIVE_PUBLIC_URL")
+        if raw_env_pub:
+            try:
+                env_pub = validate_custom_url(raw_env_pub)
+                if env_pub:
+                    return env_pub
+            except ValueError:
+                logger.warning("Ignoring invalid FAMDRIVE_PUBLIC_URL environment value")
         return f"http://{detect_lan_ip()}:{cfg.port}"
 
     def is_compression_enabled() -> bool:
@@ -548,6 +576,13 @@ def create_app(base_dir: Path | None = None, *, testing: bool = False) -> FastAP
                         media_type=mime,
                         headers=headers,
                     )
+                if hdr["algo_id"] in (compress.ALGO_ZSTD, compress.ALGO_ZLIB) and orig_size > 0:
+                    headers = {**base_headers, "Content-Length": str(orig_size)}
+                    return StreamingResponse(
+                        compress.iter_fmc_stream(target, hdr=hdr),
+                        media_type=mime,
+                        headers=headers,
+                    )
                 plain = compress.decompress_file(target)
             except ValueError as exc:
                 raise HTTPException(status_code=500, detail=str(exc))
@@ -560,19 +595,26 @@ def create_app(base_dir: Path | None = None, *, testing: bool = False) -> FastAP
             headers=base_headers,
         )
 
-    # --- Static Pages ---
+    # --- System & Static Pages ---
+    system_router = APIRouter()
 
-    @app.get("/", include_in_schema=False)
+    @system_router.get("/health", include_in_schema=False)
+    @system_router.get("/api/health")
+    def health():
+        return {"status": "ok", "version": "1.3.0"}
+
+    @system_router.get("/", include_in_schema=False)
     def serve_index():
         return FileResponse(static_dir / "index.html")
 
-    @app.get("/s/{share_id}", include_in_schema=False)
+    @system_router.get("/s/{share_id}", include_in_schema=False)
     def serve_share_page(share_id: str):
         return FileResponse(static_dir / "share.html")
 
     # --- Auth & QR Pairing ---
+    auth_router = APIRouter()
 
-    @app.get("/api/auth/status")
+    @auth_router.get("/api/auth/status")
     def auth_status(request: Request):
         token = get_session_token(request)
         authed = auth.validate_session(db, token)
@@ -594,7 +636,7 @@ def create_app(base_dir: Path | None = None, *, testing: bool = False) -> FastAP
             "public_url": tsnap["public_url"],
         }
 
-    @app.post("/api/auth/setup", dependencies=[Depends(require_csrf)])
+    @auth_router.post("/api/auth/setup", dependencies=[Depends(require_csrf)])
     def auth_setup(body: PasswordBody, request: Request):
         if not is_loopback_direct(request):
             raise HTTPException(status_code=403, detail="Initial password setup is restricted to this computer (localhost)")
@@ -607,13 +649,15 @@ def create_app(base_dir: Path | None = None, *, testing: bool = False) -> FastAP
         set_session_cookie(request, resp, token)
         return resp
 
-    @app.post("/api/auth/login", dependencies=[Depends(require_csrf)])
+    @auth_router.post("/api/auth/login", dependencies=[Depends(require_csrf)])
     def auth_login(body: PasswordBody, request: Request):
         ip = client_ip(request)
+        direct_local = is_loopback_direct(request)
         if not login_limiter.try_acquire(ip):
             raise HTTPException(status_code=429, detail="Too many failed login attempts. Try again in a minute.")
-        if not global_login_limiter.try_acquire("login"):
-            login_limiter.finish(ip, failed=False)
+        use_global = not direct_local
+        if use_global and not global_login_limiter.try_acquire("login"):
+            login_limiter.release_slot(ip)
             raise HTTPException(status_code=429, detail="Too many failed login attempts. Try again in a minute.")
 
         failed = True
@@ -630,9 +674,10 @@ def create_app(base_dir: Path | None = None, *, testing: bool = False) -> FastAP
             return resp
         finally:
             login_limiter.finish(ip, failed=failed)
-            global_login_limiter.finish("login", failed=failed)
+            if use_global:
+                global_login_limiter.finish("login", failed=failed)
 
-    @app.post("/api/auth/logout", dependencies=[Depends(require_csrf)])
+    @auth_router.post("/api/auth/logout", dependencies=[Depends(require_csrf)])
     def auth_logout(request: Request):
         token = get_session_token(request)
         vault.lock(token)
@@ -647,7 +692,7 @@ def create_app(base_dir: Path | None = None, *, testing: bool = False) -> FastAP
         )
         return resp
 
-    @app.post("/api/auth/logout-all", dependencies=[Depends(require_csrf)])
+    @auth_router.post("/api/auth/logout-all", dependencies=[Depends(require_csrf)])
     def auth_logout_all(request: Request, _session: str = Depends(require_session)):
         vault.lock_all()
         auth.delete_all_sessions(db)
@@ -661,7 +706,7 @@ def create_app(base_dir: Path | None = None, *, testing: bool = False) -> FastAP
         )
         return resp
 
-    @app.post("/api/auth/pair-token", dependencies=[Depends(require_csrf)])
+    @auth_router.post("/api/auth/pair-token", dependencies=[Depends(require_csrf)])
     def auth_pair_token(request: Request, _session: str = Depends(require_session)):
         token = auth.create_pair_token(db, ttl_seconds=300)
         lan_base = f"http://{detect_lan_ip()}:{cfg.port}"
@@ -676,32 +721,7 @@ def create_app(base_dir: Path | None = None, *, testing: bool = False) -> FastAP
             "expires_in": 300,
         }
 
-    # --- Remote Access (Cloudflare Tunnel) ---
-
-    @app.get("/api/tunnel/status")
-    def api_tunnel_status(_session: str = Depends(require_session)):
-        return tunnel.snapshot()
-
-    @app.post("/api/tunnel/start", dependencies=[Depends(require_csrf)])
-    def api_tunnel_start(request: Request, body: TunnelStartBody | None = None, _session: str = Depends(require_session)):
-        token = body.token if body is not None else None
-        custom_url = body.custom_url if body is not None else None
-        if (token or custom_url) and not is_loopback_direct(request):
-            raise HTTPException(
-                status_code=403,
-                detail="Custom tunnel token or URL overrides require direct localhost access",
-            )
-        try:
-            validate_custom_url(custom_url)
-            return tunnel.start(token=token, custom_url=custom_url)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
-
-    @app.post("/api/tunnel/stop", dependencies=[Depends(require_csrf)])
-    def api_tunnel_stop(_session: str = Depends(require_session)):
-        return tunnel.stop()
-
-    @app.get("/pair/{token}", include_in_schema=False)
+    @auth_router.get("/pair/{token}", include_in_schema=False)
     def pair_confirm_page(token: str, request: Request):
         safe_token = html.escape(token, quote=True)
         pair_csrf = secrets.token_urlsafe(18)
@@ -719,6 +739,7 @@ def create_app(base_dir: Path | None = None, *, testing: bool = False) -> FastAP
             "<button type='submit' class='pair-btn'>Sign In</button>"
             "</form></div></body></html>"
         )
+        resp.headers["Cache-Control"] = "no-store"
         resp.set_cookie(
             key=PAIR_CSRF_COOKIE,
             value=pair_csrf,
@@ -730,11 +751,11 @@ def create_app(base_dir: Path | None = None, *, testing: bool = False) -> FastAP
         )
         return resp
 
-    @app.post("/pair/{token}", include_in_schema=False)
+    @auth_router.post("/pair/{token}", include_in_schema=False)
     def pair_device(token: str, request: Request, csrf_token: str = Form("")):
         cookie_csrf = request.cookies.get(PAIR_CSRF_COOKIE, "")
         if not cookie_csrf or not csrf_token or not hmac.compare_digest(csrf_token, cookie_csrf):
-            return HTMLResponse(
+            resp = HTMLResponse(
                 "<!DOCTYPE html><html><head><meta charset='UTF-8'>"
                 "<link rel='stylesheet' href='/static/style.css'></head>"
                 "<body class='pair-page'><div class='pair-card'>"
@@ -743,8 +764,10 @@ def create_app(base_dir: Path | None = None, *, testing: bool = False) -> FastAP
                 "</div></body></html>",
                 status_code=403,
             )
+            resp.headers["Cache-Control"] = "no-store"
+            return resp
         if not auth.consume_pair_token(db, token):
-            return HTMLResponse(
+            resp = HTMLResponse(
                 "<!DOCTYPE html><html><head><meta charset='UTF-8'>"
                 "<link rel='stylesheet' href='/static/style.css'></head>"
                 "<body class='pair-page'><div class='pair-card'>"
@@ -753,8 +776,11 @@ def create_app(base_dir: Path | None = None, *, testing: bool = False) -> FastAP
                 "</div></body></html>",
                 status_code=401,
             )
+            resp.headers["Cache-Control"] = "no-store"
+            return resp
         session_token = auth.create_session(db)
         resp = RedirectResponse(url="/#drop", status_code=303)
+        resp.headers["Cache-Control"] = "no-store"
         resp.delete_cookie(
             PAIR_CSRF_COOKIE,
             path="/pair",
@@ -765,67 +791,99 @@ def create_app(base_dir: Path | None = None, *, testing: bool = False) -> FastAP
         set_session_cookie(request, resp, session_token)
         return resp
 
-    # --- Files & Gallery ---
+    # --- Remote Access (Cloudflare Tunnel) ---
+    tunnel_router = APIRouter()
 
-    @app.get("/api/files")
+    @tunnel_router.get("/api/tunnel/status")
+    def api_tunnel_status(_session: str = Depends(require_session)):
+        return tunnel.snapshot()
+
+    @tunnel_router.post("/api/tunnel/start", dependencies=[Depends(require_csrf)])
+    def api_tunnel_start(request: Request, body: TunnelStartBody | None = None, _session: str = Depends(require_session)):
+        token = body.token if body is not None else None
+        custom_url = body.custom_url if body is not None else None
+        if (token or custom_url) and not is_loopback_direct(request):
+            raise HTTPException(
+                status_code=403,
+                detail="Custom tunnel token or URL overrides require direct localhost access",
+            )
+        try:
+            validate_custom_url(custom_url)
+            return tunnel.start(token=token, custom_url=custom_url)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @tunnel_router.post("/api/tunnel/stop", dependencies=[Depends(require_csrf)])
+    def api_tunnel_stop(_session: str = Depends(require_session)):
+        return tunnel.stop()
+
+    # --- Files, Compression & Upload Lifecycle ---
+    files_router = APIRouter()
+
+    @files_router.get("/api/files")
     def api_list_files(path: str = "", _session: str = Depends(require_session)):
         items = _handle_file_errors(lambda: files.list_directory(cfg.storage_dir, path))
         clean = path.replace("\\", "/").strip("/")
         return {"path": clean, "items": items}
 
-    @app.post("/api/folders", dependencies=[Depends(require_csrf)])
+    @files_router.post("/api/folders", dependencies=[Depends(require_csrf)])
     def api_create_folder(body: FolderBody, _session: str = Depends(require_session)):
         return _handle_file_errors(lambda: files.create_folder(cfg.storage_dir, body.parent, body.name))
 
-    @app.post("/api/files/rename", dependencies=[Depends(require_csrf)])
+    @files_router.post("/api/files/rename", dependencies=[Depends(require_csrf)])
     def api_rename_file(body: RenameBody, _session: str = Depends(require_session)):
-        return _handle_file_errors(lambda: files.rename_item(cfg.storage_dir, body.path, body.new_name))
+        info = _handle_file_errors(lambda: files.rename_item(cfg.storage_dir, body.path, body.new_name))
+        shares.update_share_paths_on_rename(db, body.path, info["path"])
+        return info
 
-    @app.post("/api/files/move", dependencies=[Depends(require_csrf)])
+    @files_router.post("/api/files/move", dependencies=[Depends(require_csrf)])
     def api_move_file(body: MoveBody, _session: str = Depends(require_session)):
-        return _handle_file_errors(lambda: files.move_item(cfg.storage_dir, body.src, body.dst_folder))
+        info = _handle_file_errors(lambda: files.move_item(cfg.storage_dir, body.src, body.dst_folder))
+        shares.update_share_paths_on_rename(db, body.src, info["path"])
+        return info
 
-    @app.delete("/api/files", dependencies=[Depends(require_csrf)])
+    @files_router.delete("/api/files", dependencies=[Depends(require_csrf)])
     def api_delete_file(path: str = Query(...), _session: str = Depends(require_session)):
         _handle_file_errors(lambda: files.delete_item(cfg.storage_dir, path))
+        shares.delete_shares_for_path(db, path)
         return {"ok": True}
 
-    @app.get("/api/search")
+    @files_router.get("/api/search")
     def api_search(q: str = "", _session: str = Depends(require_session)):
         return {"query": q, "items": files.search_files(cfg.storage_dir, q)}
 
-    @app.get("/api/file")
+    @files_router.get("/api/file")
     def api_serve_file(request: Request, path: str = Query(...), _session: str = Depends(require_session)):
         target = _handle_file_errors(lambda: files.resolve_existing_path(cfg.storage_dir, path))
         if not target.exists() or not target.is_file():
             raise HTTPException(status_code=404, detail="File not found")
         return serve_logical_file(target, request, as_attachment=False)
 
-    @app.get("/api/download")
+    @files_router.get("/api/download")
     def api_download_file(request: Request, path: str = Query(...), _session: str = Depends(require_session)):
         target = _handle_file_errors(lambda: files.resolve_existing_path(cfg.storage_dir, path))
         if not target.exists() or not target.is_file():
             raise HTTPException(status_code=404, detail="File not found")
         return serve_logical_file(target, request, as_attachment=True)
 
-    @app.get("/api/gallery")
+    @files_router.get("/api/gallery")
     def api_gallery(_session: str = Depends(require_session)):
         return {"items": files.list_gallery(cfg.storage_dir)}
 
-    @app.get("/api/thumb")
+    @files_router.get("/api/thumb")
     def api_thumb(path: str = Query(...), _session: str = Depends(require_session)):
         thumb_path = _handle_file_errors(
-            lambda: files.get_or_create_thumbnail(cfg.storage_dir, cfg.thumbs_dir, path)
+            lambda: files.get_or_create_thumbnail(
+                cfg.storage_dir, cfg.thumbs_dir, path, max_thumbs=cfg.max_thumbs
+            )
         )
         return FileResponse(thumb_path, media_type="image/jpeg")
 
-    @app.get("/api/storage")
+    @files_router.get("/api/storage")
     def api_storage(_session: str = Depends(require_session)):
         return files.disk_usage(cfg.storage_dir)
 
-    # --- Lossless Compression Engine ---
-
-    @app.get("/api/compression/status")
+    @files_router.get("/api/compression/status")
     def api_compression_status(_session: str = Depends(require_session)):
         return {
             "enabled": is_compression_enabled(),
@@ -833,7 +891,7 @@ def create_app(base_dir: Path | None = None, *, testing: bool = False) -> FastAP
             "stats": files.disk_usage(cfg.storage_dir),
         }
 
-    @app.post("/api/compression/toggle", dependencies=[Depends(require_csrf)])
+    @files_router.post("/api/compression/toggle", dependencies=[Depends(require_csrf)])
     def api_compression_toggle(body: CompressionToggleBody, _session: str = Depends(require_session)):
         db.set_setting("compression_enabled", "1" if body.enabled else "0")
         return {
@@ -842,14 +900,33 @@ def create_app(base_dir: Path | None = None, *, testing: bool = False) -> FastAP
             "stats": files.disk_usage(cfg.storage_dir),
         }
 
-    @app.post("/api/compression/optimize", dependencies=[Depends(require_csrf)])
+    @files_router.post("/api/compression/optimize", dependencies=[Depends(require_csrf)])
     def api_compression_optimize(_session: str = Depends(require_session)):
-        summary = compress.compress_existing_files(cfg.storage_dir)
+        summary = _handle_file_errors(
+            lambda: compress.compress_existing_files(
+                cfg.storage_dir, min_free_bytes=cfg.min_free_disk_bytes
+            )
+        )
+        files.invalidate_storage_cache(cfg.storage_dir)
         return {**summary, "stats": files.disk_usage(cfg.storage_dir)}
 
-    # --- Resumable Chunked Uploads ---
+    @files_router.get("/api/uploads")
+    def api_list_uploads(session: str = Depends(require_session)):
+        session_hash = auth._hash_session_token(session)
+        return {"uploads": _handle_file_errors(lambda: files.list_uploads(cfg.uploads_dir, session_hash))}
 
-    @app.post("/api/upload/init", dependencies=[Depends(require_csrf)])
+    @files_router.get("/api/upload/{upload_id}")
+    def api_get_upload(upload_id: str, session: str = Depends(require_session)):
+        session_hash = auth._hash_session_token(session)
+        return _handle_file_errors(lambda: files.get_upload_status(cfg.uploads_dir, upload_id, session_hash))
+
+    @files_router.delete("/api/upload/{upload_id}", dependencies=[Depends(require_csrf)])
+    def api_cancel_upload(upload_id: str, session: str = Depends(require_session)):
+        session_hash = auth._hash_session_token(session)
+        cancelled = _handle_file_errors(lambda: files.cancel_upload(cfg.uploads_dir, upload_id, session_hash))
+        return {"ok": True, "cancelled": cancelled}
+
+    @files_router.post("/api/upload/init", dependencies=[Depends(require_csrf)])
     def api_upload_init(body: UploadInitBody, session: str = Depends(require_session)):
         def _run():
             files.resolve_safe_path(cfg.storage_dir, body.folder)
@@ -862,52 +939,79 @@ def create_app(base_dir: Path | None = None, *, testing: bool = False) -> FastAP
                 session_scope=auth._hash_session_token(session),
                 max_pending_bytes=cfg.max_pending_upload_bytes,
                 min_free_bytes=cfg.min_free_disk_bytes,
+                is_owner_active_fn=lambda sh: auth.is_session_hash_active(db, sh),
             )
 
         return _handle_file_errors(_run)
 
-    @app.put("/api/upload/chunk/{upload_id}/{index}", dependencies=[Depends(require_csrf)])
+    @files_router.put("/api/upload/chunk/{upload_id}/{index}", dependencies=[Depends(require_csrf)])
     async def api_upload_chunk(
         upload_id: str, index: int, request: Request, session: str = Depends(require_session)
     ):
         session_hash = auth._hash_session_token(session)
-        await run_in_threadpool(
+        meta = await run_in_threadpool(
             lambda: _handle_file_errors(
                 lambda: files.verify_upload_chunk_target(cfg.uploads_dir, upload_id, index, session_hash)
             )
         )
-
+        exp_len = files.expected_chunk_len(meta, index)
         cl = request.headers.get("content-length")
-        if cl is not None and (not cl.strip().isdigit() or int(cl.strip()) > cfg.chunk_size):
-            raise HTTPException(status_code=413, detail="Chunk exceeds maximum chunk size")
+        if cl is not None:
+            if not cl.strip().isdigit() or int(cl.strip()) > cfg.chunk_size:
+                raise HTTPException(status_code=413, detail="Chunk exceeds maximum chunk size")
+            if int(cl.strip()) != exp_len:
+                raise HTTPException(status_code=400, detail=f"Expected {exp_len} bytes for chunk {index}")
+
+        job_dir = files.resolve_safe_path(cfg.uploads_dir, upload_id)
+        fd, tmp_name = tempfile.mkstemp(dir=job_dir, prefix=f".{index}_", suffix=".tmp")
+        os.close(fd)
+        tmp_chunk = Path(tmp_name)
 
         buf = bytearray()
-        async for chunk in request.stream():
-            if not chunk:
-                continue
-            if len(buf) + len(chunk) > cfg.chunk_size:
-                raise HTTPException(status_code=413, detail="Chunk exceeds maximum chunk size")
-            buf.extend(chunk)
-        data = bytes(buf)
+        total_chunk_bytes = 0
+        try:
+            async for part in request.stream():
+                if not part:
+                    continue
+                total_chunk_bytes += len(part)
+                if total_chunk_bytes > cfg.chunk_size:
+                    raise HTTPException(status_code=413, detail="Chunk exceeds maximum chunk size")
+                buf.extend(part)
+                if len(buf) >= 256 * 1024:
+                    flush = bytes(buf)
+                    buf.clear()
+                    await run_in_threadpool(_append_bytes, tmp_chunk, flush)
+            if buf:
+                flush = bytes(buf)
+                buf.clear()
+                await run_in_threadpool(_append_bytes, tmp_chunk, flush)
 
-        await run_in_threadpool(
-            lambda: _handle_file_errors(
-                lambda: files.save_chunk(
-                    cfg.uploads_dir,
-                    upload_id,
-                    index,
-                    data,
-                    session_scope=session_hash,
-                    max_pending_bytes=cfg.max_pending_upload_bytes,
-                    min_free_bytes=cfg.min_free_disk_bytes,
+            await run_in_threadpool(
+                lambda: _handle_file_errors(
+                    lambda: files.save_chunk_from_file(
+                        cfg.uploads_dir,
+                        upload_id,
+                        index,
+                        tmp_chunk,
+                        total_chunk_bytes,
+                        session_scope=session_hash,
+                        max_pending_bytes=cfg.max_pending_upload_bytes,
+                        min_free_bytes=cfg.min_free_disk_bytes,
+                    )
                 )
             )
-        )
-        return {"ok": True, "index": index, "bytes": len(data)}
+            return {"ok": True, "index": index, "bytes": total_chunk_bytes}
+        except BaseException:
+            if tmp_chunk.exists():
+                try:
+                    tmp_chunk.unlink()
+                except OSError:
+                    pass
+            raise
 
-    @app.post("/api/upload/complete/{upload_id}", dependencies=[Depends(require_csrf)])
+    @files_router.post("/api/upload/complete/{upload_id}", dependencies=[Depends(require_csrf)])
     async def api_upload_complete(upload_id: str, session: str = Depends(require_session)):
-        enabled = is_compression_enabled()
+        enabled = await run_in_threadpool(is_compression_enabled)
         session_hash = auth._hash_session_token(session)
         return await run_in_threadpool(
             lambda: _handle_file_errors(
@@ -922,13 +1026,13 @@ def create_app(base_dir: Path | None = None, *, testing: bool = False) -> FastAP
             )
         )
 
-    @app.post("/api/upload/simple", dependencies=[Depends(require_csrf)])
+    @files_router.post("/api/upload/simple", dependencies=[Depends(require_csrf)])
     async def api_upload_simple(request: Request, _session: str = Depends(require_session)):
         fields, filename, tmp_path, file_size = await _stream_multipart_upload(
-            request, cfg.uploads_dir, MAX_DROP_BYTES
+            request, cfg.uploads_dir, cfg.max_drop_bytes, min_free_bytes=cfg.min_free_disk_bytes
         )
         folder = fields.get("folder", "")
-        enabled = is_compression_enabled()
+        enabled = await run_in_threadpool(is_compression_enabled)
 
         def _save():
             dst_dir = files.resolve_safe_path(cfg.storage_dir, folder)
@@ -942,6 +1046,7 @@ def create_app(base_dir: Path | None = None, *, testing: bool = False) -> FastAP
                 enabled=enabled,
                 min_free_bytes=cfg.min_free_disk_bytes,
             )
+            files.invalidate_storage_cache(cfg.storage_dir)
             return files._item_info(cfg.storage_dir, dst)
 
         try:
@@ -954,8 +1059,9 @@ def create_app(base_dir: Path | None = None, *, testing: bool = False) -> FastAP
                     pass
 
     # --- Share Links & Drop Links ---
+    shares_router = APIRouter()
 
-    @app.get("/api/shares")
+    @shares_router.get("/api/shares")
     def api_list_shares(request: Request, _session: str = Depends(require_session)):
         base_url = resolve_base_url(request)
         rows = shares.list_shares(db)
@@ -963,7 +1069,7 @@ def create_app(base_dir: Path | None = None, *, testing: bool = False) -> FastAP
             row["url"] = f"{base_url}/s/{row['id']}"
         return {"base_url": base_url, "shares": rows}
 
-    @app.post("/api/shares", dependencies=[Depends(require_csrf)])
+    @shares_router.post("/api/shares", dependencies=[Depends(require_csrf)])
     def api_create_share(body: ShareCreateBody, request: Request, _session: str = Depends(require_session)):
         row = _handle_file_errors(
             lambda: shares.create_share(
@@ -983,20 +1089,20 @@ def create_app(base_dir: Path | None = None, *, testing: bool = False) -> FastAP
         row["qr_svg"] = qr.make_qr_svg(share_url, scale=4)
         return row
 
-    @app.delete("/api/shares/{share_id}", dependencies=[Depends(require_csrf)])
+    @shares_router.delete("/api/shares/{share_id}", dependencies=[Depends(require_csrf)])
     def api_delete_share(share_id: str, _session: str = Depends(require_session)):
         if not shares.delete_share(db, share_id):
             raise HTTPException(status_code=404, detail="Share not found")
         return {"ok": True}
 
-    @app.get("/api/public/share/{share_id}")
+    @shares_router.get("/api/public/share/{share_id}")
     def api_public_share_meta(share_id: str):
         meta = shares.get_public_share_meta(db, cfg.storage_dir, share_id)
         if meta is None:
             raise HTTPException(status_code=404, detail="Share link not found")
         return meta
 
-    @app.post("/api/public/share/{share_id}/download", dependencies=[Depends(require_csrf)])
+    @shares_router.post("/api/public/share/{share_id}/download", dependencies=[Depends(require_csrf)])
     def api_public_share_download(share_id: str, request: Request, body: ShareDownloadBody | None = None):
         ip = client_ip(request)
         limit_key = f"dl:{ip}:{share_id}"
@@ -1004,7 +1110,7 @@ def create_app(base_dir: Path | None = None, *, testing: bool = False) -> FastAP
         if not share_limiter.try_acquire(limit_key):
             raise HTTPException(status_code=429, detail="Too many attempts. Try again later.")
         if not global_share_limiter.try_acquire(global_key):
-            share_limiter.finish(limit_key, failed=False)
+            share_limiter.release_slot(limit_key)
             raise HTTPException(status_code=429, detail="Too many attempts. Try again later.")
 
         passcode = body.passcode if body is not None else None
@@ -1019,7 +1125,7 @@ def create_app(base_dir: Path | None = None, *, testing: bool = False) -> FastAP
             share_limiter.finish(limit_key, failed=failed)
             global_share_limiter.finish(global_key, failed=failed)
 
-    @app.post("/api/public/share/{share_id}/upload", dependencies=[Depends(require_csrf)])
+    @shares_router.post("/api/public/share/{share_id}/upload", dependencies=[Depends(require_csrf)])
     async def api_public_share_upload(share_id: str, request: Request):
         ip = client_ip(request)
         limit_key = f"up:{ip}:{share_id}"
@@ -1036,7 +1142,7 @@ def create_app(base_dir: Path | None = None, *, testing: bool = False) -> FastAP
             if not share_limiter.try_acquire(limit_key):
                 raise HTTPException(status_code=429, detail="Too many attempts. Try again later.")
             if not global_share_limiter.try_acquire(global_key):
-                share_limiter.finish(limit_key, failed=False)
+                share_limiter.release_slot(limit_key)
                 raise HTTPException(status_code=429, detail="Too many attempts. Try again later.")
             failed = False
             try:
@@ -1055,21 +1161,22 @@ def create_app(base_dir: Path | None = None, *, testing: bool = False) -> FastAP
             verified_passcode = True
 
         fields, filename, tmp_path, file_size = await _stream_multipart_upload(
-            request, cfg.uploads_dir, MAX_DROP_BYTES
+            request, cfg.uploads_dir, cfg.max_drop_bytes, min_free_bytes=cfg.min_free_disk_bytes
         )
         try:
             if row["passcode_hash"] is not None and not verified_passcode:
                 await _check_passcode(fields.get("passcode"))
-
+            comp_enabled = await run_in_threadpool(is_compression_enabled)
             return await run_in_threadpool(
                 lambda: shares.save_drop_upload_from_file(
                     db,
+                    cfg.storage_dir,
                     target_dir,
                     share_id,
                     filename,
                     tmp_path,
                     file_size,
-                    compress_enabled=is_compression_enabled(),
+                    compress_enabled=comp_enabled,
                     min_free_bytes=cfg.min_free_disk_bytes,
                 )
             )
@@ -1084,16 +1191,17 @@ def create_app(base_dir: Path | None = None, *, testing: bool = False) -> FastAP
                 except OSError:
                     pass
 
-    # --- Locked Vault (AES-256-GCM) ---
+    # --- Locked Vault (AES-256-GCM STREAM) ---
+    vault_router = APIRouter()
 
-    @app.get("/api/vault/status")
+    @vault_router.get("/api/vault/status")
     def api_vault_status(session: str = Depends(require_session)):
         return {
             "initialized": vault.is_initialized(),
             "unlocked": vault.is_unlocked(session),
         }
 
-    @app.post("/api/vault/setup", dependencies=[Depends(require_csrf)])
+    @vault_router.post("/api/vault/setup", dependencies=[Depends(require_csrf)])
     def api_vault_setup(body: VaultSetupBody, session: str = Depends(require_session)):
         try:
             recovery_key = vault.setup_vault(body.passphrase, session)
@@ -1105,13 +1213,14 @@ def create_app(base_dir: Path | None = None, *, testing: bool = False) -> FastAP
             "recovery_qr_svg": qr.make_qr_svg(recovery_key, scale=4),
         }
 
-    @app.post("/api/vault/unlock", dependencies=[Depends(require_csrf)])
+    @vault_router.post("/api/vault/unlock", dependencies=[Depends(require_csrf)])
     def api_vault_unlock(body: VaultUnlockBody, request: Request, session: str = Depends(require_session)):
         ip = client_ip(request)
+        use_global = not is_loopback_direct(request)
         if not vault_limiter.try_acquire(ip):
             raise HTTPException(status_code=429, detail="Too many vault unlock attempts. Try again in a minute.")
-        if not global_vault_limiter.try_acquire("vault"):
-            vault_limiter.finish(ip, failed=False)
+        if use_global and not global_vault_limiter.try_acquire("vault"):
+            vault_limiter.release_slot(ip)
             raise HTTPException(status_code=429, detail="Too many vault unlock attempts. Try again in a minute.")
 
         failed = True
@@ -1126,15 +1235,17 @@ def create_app(base_dir: Path | None = None, *, testing: bool = False) -> FastAP
             raise HTTPException(status_code=exc.status_code, detail=exc.message)
         finally:
             vault_limiter.finish(ip, failed=failed)
-            global_vault_limiter.finish("vault", failed=failed)
+            if use_global:
+                global_vault_limiter.finish("vault", failed=failed)
 
-    @app.post("/api/vault/recover", dependencies=[Depends(require_csrf)])
+    @vault_router.post("/api/vault/recover", dependencies=[Depends(require_csrf)])
     def api_vault_recover(body: VaultRecoverBody, request: Request, session: str = Depends(require_session)):
         ip = client_ip(request)
+        use_global = not is_loopback_direct(request)
         if not vault_limiter.try_acquire(ip):
             raise HTTPException(status_code=429, detail="Too many recovery attempts. Try again in a minute.")
-        if not global_vault_limiter.try_acquire("vault"):
-            vault_limiter.finish(ip, failed=False)
+        if use_global and not global_vault_limiter.try_acquire("vault"):
+            vault_limiter.release_slot(ip)
             raise HTTPException(status_code=429, detail="Too many recovery attempts. Try again in a minute.")
 
         failed = True
@@ -1153,29 +1264,32 @@ def create_app(base_dir: Path | None = None, *, testing: bool = False) -> FastAP
             raise HTTPException(status_code=exc.status_code, detail=exc.message)
         finally:
             vault_limiter.finish(ip, failed=failed)
-            global_vault_limiter.finish("vault", failed=failed)
+            if use_global:
+                global_vault_limiter.finish("vault", failed=failed)
 
-    @app.post("/api/vault/lock", dependencies=[Depends(require_csrf)])
+    @vault_router.post("/api/vault/lock", dependencies=[Depends(require_csrf)])
     def api_vault_lock(session: str = Depends(require_session)):
         vault.lock(session)
         return {"ok": True}
 
-    @app.get("/api/vault/items")
+    @vault_router.get("/api/vault/items")
     def api_vault_items(session: str = Depends(require_session)):
         try:
             return {"items": vault.list_items(session)}
         except VaultError as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.message)
 
-    @app.post("/api/vault/upload", dependencies=[Depends(require_csrf)])
+    @vault_router.post("/api/vault/upload", dependencies=[Depends(require_csrf)])
     async def api_vault_upload(request: Request, session: str = Depends(require_session)):
-        if not vault.is_initialized():
+        inited = await run_in_threadpool(vault.is_initialized)
+        if not inited:
             raise HTTPException(status_code=400, detail="Vault is not set up yet")
-        if not vault.is_unlocked(session):
+        unlocked = await run_in_threadpool(vault.is_unlocked, session)
+        if not unlocked:
             raise HTTPException(status_code=423, detail="Vault is locked")
 
         _, fname, tmp_path, file_size = await _stream_multipart_upload(
-            request, cfg.uploads_dir, MAX_VAULT_BYTES
+            request, cfg.uploads_dir, cfg.max_vault_bytes, min_free_bytes=cfg.min_free_disk_bytes
         )
         safe_mime, _ = files.classify_file(Path(fname))
         try:
@@ -1193,23 +1307,24 @@ def create_app(base_dir: Path | None = None, *, testing: bool = False) -> FastAP
                 except OSError:
                     pass
 
-    @app.get("/api/vault/download/{item_id}")
+    @vault_router.get("/api/vault/download/{item_id}")
     def api_vault_download(item_id: str, session: str = Depends(require_session)):
         try:
-            filename, mime, plaintext = vault.decrypt_item(session, item_id)
+            filename, mime, total_size, chunk_iter = vault.open_decrypt_stream(session, item_id)
         except VaultError as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.message)
-        return Response(
-            content=plaintext,
+        return StreamingResponse(
+            chunk_iter,
             media_type=mime,
             headers={
                 "Content-Disposition": _content_disposition(filename, True),
+                "Content-Length": str(total_size),
                 "Cache-Control": "no-store",
                 "X-Content-Type-Options": "nosniff",
             },
         )
 
-    @app.delete("/api/vault/items/{item_id}", dependencies=[Depends(require_csrf)])
+    @vault_router.delete("/api/vault/items/{item_id}", dependencies=[Depends(require_csrf)])
     def api_vault_delete(item_id: str, session: str = Depends(require_session)):
         try:
             deleted = vault.delete_item(session, item_id)
@@ -1219,5 +1334,11 @@ def create_app(base_dir: Path | None = None, *, testing: bool = False) -> FastAP
             raise HTTPException(status_code=404, detail="Vault item not found")
         return {"ok": True}
 
+    app.include_router(system_router)
+    app.include_router(auth_router)
+    app.include_router(tunnel_router)
+    app.include_router(files_router)
+    app.include_router(shares_router)
+    app.include_router(vault_router)
     app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
     return app

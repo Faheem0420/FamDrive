@@ -86,12 +86,11 @@ def setup_password(db: Database, password: str) -> None:
     if len(password) < 8 or len(password) > 1024:
         raise ValueError("Password must be between 8 and 1024 characters")
     pw_hash = hash_secret(password)
-    with db.lock:
-        cur = db.conn.execute(
+    with db.transaction() as conn:
+        cur = conn.execute(
             "INSERT OR IGNORE INTO settings(key, value) VALUES('admin_password_hash', ?)",
             (pw_hash,),
         )
-        db.conn.commit()
         if cur.rowcount != 1:
             raise ValueError("Password is already configured")
 
@@ -105,11 +104,12 @@ def create_session(db: Database, ttl_days: int = 7) -> str:
     now = time.time()
     token = secrets.token_urlsafe(32)
     token_hash = _hash_session_token(token)
-    db.execute("DELETE FROM sessions WHERE expires_at <= ?", (now,))
-    db.execute(
-        "INSERT INTO sessions(token, created_at, expires_at) VALUES(?, ?, ?)",
-        (token_hash, now, now + ttl_days * 86400),
-    )
+    with db.transaction() as conn:
+        conn.execute("DELETE FROM sessions WHERE expires_at <= ?", (now,))
+        conn.execute(
+            "INSERT INTO sessions(token, created_at, expires_at) VALUES(?, ?, ?)",
+            (token_hash, now, now + ttl_days * 86400),
+        )
     return token
 
 
@@ -126,6 +126,16 @@ def validate_session(db: Database, token: str | None) -> bool:
     return True
 
 
+def is_session_hash_active(db: Database, session_hash: str) -> bool:
+    """Return True if a hashed session token still exists and is unexpired."""
+    if not session_hash:
+        return False
+    row = db.fetchone("SELECT expires_at FROM sessions WHERE token = ?", (session_hash,))
+    if row is None:
+        return False
+    return row["expires_at"] > time.time()
+
+
 def delete_session(db: Database, token: str | None) -> None:
     if token:
         db.execute("DELETE FROM sessions WHERE token = ?", (_hash_session_token(token),))
@@ -133,19 +143,17 @@ def delete_session(db: Database, token: str | None) -> None:
 
 def delete_all_sessions(db: Database) -> None:
     """Revoke every active session and pending pairing token across all devices."""
-    with db.lock:
-        db.conn.execute("DELETE FROM sessions")
-        db.conn.execute("DELETE FROM pair_tokens")
-        db.conn.commit()
+    with db.transaction() as conn:
+        conn.execute("DELETE FROM sessions")
+        conn.execute("DELETE FROM pair_tokens")
 
 
 def reset_password(db: Database) -> bool:
     """Clear admin login password and active sessions while keeping files, shares, and Vault intact."""
-    with db.lock:
-        cur = db.conn.execute("DELETE FROM settings WHERE key = 'admin_password_hash'")
-        db.conn.execute("DELETE FROM sessions")
-        db.conn.execute("DELETE FROM pair_tokens")
-        db.conn.commit()
+    with db.transaction() as conn:
+        cur = conn.execute("DELETE FROM settings WHERE key = 'admin_password_hash'")
+        conn.execute("DELETE FROM sessions")
+        conn.execute("DELETE FROM pair_tokens")
         return cur.rowcount > 0
 
 
@@ -153,20 +161,19 @@ def create_pair_token(db: Database, ttl_seconds: int = 300, max_active: int = 3)
     now = time.time()
     token = secrets.token_urlsafe(18)
     token_hash = _hash_session_token(token)
-    with db.lock:
-        db.conn.execute("DELETE FROM pair_tokens WHERE expires_at <= ? OR used = 1", (now,))
-        db.conn.execute(
+    with db.transaction() as conn:
+        conn.execute("DELETE FROM pair_tokens WHERE expires_at <= ? OR used = 1", (now,))
+        conn.execute(
             "INSERT INTO pair_tokens(token, created_at, expires_at, used) VALUES(?, ?, ?, 0)",
             (token_hash, now, now + ttl_seconds),
         )
         if max_active > 0:
-            db.conn.execute(
+            conn.execute(
                 "DELETE FROM pair_tokens WHERE used = 0 AND token NOT IN ("
                 "SELECT token FROM pair_tokens WHERE used = 0 ORDER BY created_at DESC LIMIT ?"
                 ")",
                 (max_active,),
             )
-        db.conn.commit()
     return token
 
 
@@ -176,12 +183,11 @@ def consume_pair_token(db: Database, token: str) -> bool:
         return False
     token_hash = _hash_session_token(token)
     now = time.time()
-    with db.lock:
-        cur = db.conn.execute(
+    with db.transaction() as conn:
+        cur = conn.execute(
             "UPDATE pair_tokens SET used = 1 WHERE token = ? AND used = 0 AND expires_at > ?",
             (token_hash, now),
         )
-        db.conn.commit()
         return cur.rowcount == 1
 
 
@@ -227,6 +233,15 @@ class RateLimiter:
                 return False
             self._in_flight[key] = active + 1
             return True
+
+    def release_slot(self, key: str) -> None:
+        """Release an in-flight slot WITHOUT altering failure history."""
+        with self._lock:
+            active = self._in_flight.get(key, 0)
+            if active <= 1:
+                self._in_flight.pop(key, None)
+            else:
+                self._in_flight[key] = active - 1
 
     def finish(self, key: str, *, failed: bool) -> None:
         """Release an in-flight slot and record failure or reset key."""
