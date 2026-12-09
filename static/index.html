@@ -67,6 +67,13 @@
             <div id="storage-bar" class="progress-fill" style="width: 0%"></div>
           </div>
           <div id="storage-sub" class="muted tiny"></div>
+          <div id="storage-saved" class="tiny hidden" style="color: var(--green); font-weight: 600;"></div>
+          <hr class="divider">
+          <label class="checkbox-row tiny" style="justify-content: space-between;">
+            <span>Lossless Compress (<span id="compress-engine">zstd</span>)</span>
+            <input type="checkbox" id="compress-toggle" checked>
+          </label>
+          <button id="btn-optimize-existing" class="btn ghost small full" type="button">Optimize Existing Files</button>
         </div>
         <button id="logout-btn" class="btn ghost full">Log out</button>
       </div>

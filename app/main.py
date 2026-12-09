@@ -6,7 +6,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Redirect
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import auth, files, qr, shares
+from . import auth, compress, files, qr, shares
 from .config import AppConfig, detect_lan_ip
 from .db import Database
 from .shares import ShareError
@@ -72,6 +72,10 @@ class TunnelStartBody(BaseModel):
     custom_url: str | None = None
 
 
+class CompressionToggleBody(BaseModel):
+    enabled: bool
+
+
 def create_app(base_dir: Path | None = None) -> FastAPI:
     cfg = AppConfig.from_base_dir(base_dir)
     db = Database(cfg.db_path)
@@ -131,6 +135,23 @@ def create_app(base_dir: Path | None = None) -> FastAPI:
         if req_host and not req_host.startswith(("127.0.0.1", "localhost", "testserver")):
             return f"{request.url.scheme}://{req_host}"
         return f"http://{detect_lan_ip()}:{cfg.port}"
+
+    def is_compression_enabled() -> bool:
+        val = db.get_setting("compression_enabled")
+        return True if val is None else (val == "1")
+
+    def serve_logical_file(target: Path, as_attachment: bool) -> Response:
+        name = compress.logical_name(target)
+        mime, _ = files.classify_file(Path(name))
+        if compress.is_fmc_path(target):
+            try:
+                plain = compress.decompress_file(target)
+            except ValueError as exc:
+                raise HTTPException(status_code=500, detail=str(exc))
+            safe_name = name.replace('"', "_")
+            headers = {"Content-Disposition": f'attachment; filename="{safe_name}"'} if as_attachment else {}
+            return Response(content=plain, media_type=mime, headers=headers)
+        return FileResponse(target, media_type=mime, filename=name if as_attachment else None)
 
     # --- Static Pages ---
 
@@ -267,19 +288,17 @@ def create_app(base_dir: Path | None = None) -> FastAPI:
 
     @app.get("/api/file")
     def api_serve_file(path: str = Query(...), _session: str = Depends(require_session)):
-        target = _handle_file_errors(lambda: files.resolve_safe_path(cfg.storage_dir, path))
+        target = _handle_file_errors(lambda: files.resolve_existing_path(cfg.storage_dir, path))
         if not target.exists() or not target.is_file():
             raise HTTPException(status_code=404, detail="File not found")
-        mime, _ = files.classify_file(target)
-        return FileResponse(target, media_type=mime)
+        return serve_logical_file(target, as_attachment=False)
 
     @app.get("/api/download")
     def api_download_file(path: str = Query(...), _session: str = Depends(require_session)):
-        target = _handle_file_errors(lambda: files.resolve_safe_path(cfg.storage_dir, path))
+        target = _handle_file_errors(lambda: files.resolve_existing_path(cfg.storage_dir, path))
         if not target.exists() or not target.is_file():
             raise HTTPException(status_code=404, detail="File not found")
-        mime, _ = files.classify_file(target)
-        return FileResponse(target, media_type=mime, filename=target.name)
+        return serve_logical_file(target, as_attachment=True)
 
     @app.get("/api/gallery")
     def api_gallery(_session: str = Depends(require_session)):
@@ -295,6 +314,30 @@ def create_app(base_dir: Path | None = None) -> FastAPI:
     @app.get("/api/storage")
     def api_storage(_session: str = Depends(require_session)):
         return files.disk_usage(cfg.storage_dir)
+
+    # --- Lossless Compression Engine ---
+
+    @app.get("/api/compression/status")
+    def api_compression_status(_session: str = Depends(require_session)):
+        return {
+            "enabled": is_compression_enabled(),
+            "engine": compress.default_engine_name(),
+            "stats": files.disk_usage(cfg.storage_dir),
+        }
+
+    @app.post("/api/compression/toggle")
+    def api_compression_toggle(body: CompressionToggleBody, _session: str = Depends(require_session)):
+        db.set_setting("compression_enabled", "1" if body.enabled else "0")
+        return {
+            "enabled": is_compression_enabled(),
+            "engine": compress.default_engine_name(),
+            "stats": files.disk_usage(cfg.storage_dir),
+        }
+
+    @app.post("/api/compression/optimize")
+    def api_compression_optimize(_session: str = Depends(require_session)):
+        summary = compress.compress_existing_files(cfg.storage_dir)
+        return {**summary, "stats": files.disk_usage(cfg.storage_dir)}
 
     # --- Resumable Chunked Uploads ---
 
@@ -314,7 +357,10 @@ def create_app(base_dir: Path | None = None) -> FastAPI:
 
     @app.post("/api/upload/complete/{upload_id}")
     def api_upload_complete(upload_id: str, _session: str = Depends(require_session)):
-        return _handle_file_errors(lambda: files.complete_upload(cfg.uploads_dir, cfg.storage_dir, upload_id))
+        enabled = is_compression_enabled()
+        return _handle_file_errors(
+            lambda: files.complete_upload(cfg.uploads_dir, cfg.storage_dir, upload_id, compress_enabled=enabled)
+        )
 
     @app.post("/api/upload/simple")
     async def api_upload_simple(
@@ -323,13 +369,15 @@ def create_app(base_dir: Path | None = None) -> FastAPI:
         _session: str = Depends(require_session),
     ):
         raw = await file.read()
+        enabled = is_compression_enabled()
 
         def _save():
             dst_dir = files.resolve_safe_path(cfg.storage_dir, folder)
             if not dst_dir.exists() or not dst_dir.is_dir():
                 raise FileNotFoundError("Folder not found")
-            dst = files.unique_path(dst_dir, file.filename or "upload.bin")
-            dst.write_bytes(raw)
+            dst = compress.write_maybe_compressed(
+                dst_dir, file.filename or "upload.bin", raw, enabled=enabled
+            )
             return files._item_info(cfg.storage_dir, dst)
 
         return _handle_file_errors(_save)
@@ -384,8 +432,7 @@ def create_app(base_dir: Path | None = None) -> FastAPI:
             target = shares.authorize_download(db, cfg.storage_dir, share_id, passcode)
         except ShareError as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.message)
-        mime, _ = files.classify_file(target)
-        return FileResponse(target, media_type=mime, filename=target.name)
+        return serve_logical_file(target, as_attachment=True)
 
     @app.post("/api/public/share/{share_id}/upload")
     async def api_public_share_upload(
@@ -396,7 +443,13 @@ def create_app(base_dir: Path | None = None) -> FastAPI:
         raw = await file.read()
         try:
             return shares.save_drop_upload(
-                db, cfg.storage_dir, share_id, passcode, file.filename or "drop.bin", raw
+                db,
+                cfg.storage_dir,
+                share_id,
+                passcode,
+                file.filename or "drop.bin",
+                raw,
+                compress_enabled=is_compression_enabled(),
             )
         except ShareError as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.message)

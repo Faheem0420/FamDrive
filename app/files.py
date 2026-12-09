@@ -1,11 +1,14 @@
 """File operations, resumable chunked uploads, search, and gallery thumbnails."""
 import hashlib
+import io
 import json
 import math
 import mimetypes
 from pathlib import Path
 import shutil
 from PIL import Image, ImageOps
+
+from . import compress
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".heic", ".avif"}
 VIDEO_EXTS = {".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v"}
@@ -41,6 +44,18 @@ def resolve_safe_path(root: Path, rel_path: str = "") -> Path:
     return candidate
 
 
+def resolve_existing_path(storage_dir: Path, rel_path: str = "") -> Path:
+    """Resolve a logical path, transparently mapping `file.ext` to `file.ext.fmc` if compressed."""
+    target = resolve_safe_path(storage_dir, rel_path)
+    if target.exists():
+        return target
+    if target != storage_dir.resolve() and not compress.is_fmc_path(target):
+        fmc = target.with_name(target.name + compress.FMC_EXT)
+        if fmc.exists():
+            return fmc
+    return target
+
+
 def sanitize_name(name: str) -> str:
     """Validate a single file or folder name without path separators."""
     cleaned = Path(name.replace("\\", "/")).name.strip()
@@ -50,17 +65,17 @@ def sanitize_name(name: str) -> str:
 
 
 def unique_path(directory: Path, filename: str) -> Path:
-    """Return a non-colliding path inside `directory`."""
+    """Return a non-colliding path inside `directory`, checking raw and .fmc names."""
     clean = sanitize_name(filename)
     candidate = directory / clean
-    if not candidate.exists():
+    if not candidate.exists() and not candidate.with_name(candidate.name + compress.FMC_EXT).exists():
         return candidate
     stem = Path(clean).stem
     suffix = Path(clean).suffix
     idx = 1
     while True:
         alt = directory / f"{stem} ({idx}){suffix}"
-        if not alt.exists():
+        if not alt.exists() and not alt.with_name(alt.name + compress.FMC_EXT).exists():
             return alt
         idx += 1
 
@@ -86,16 +101,64 @@ def _item_info(storage_root: Path, entry: Path) -> dict:
     rel = entry.resolve().relative_to(storage_root.resolve()).as_posix()
     is_dir = entry.is_dir()
     if is_dir:
-        mime, kind = "inode/directory", "folder"
-        size = 0
-    else:
-        mime, kind = classify_file(entry)
-        size = stat.st_size
+        return {
+            "name": entry.name,
+            "path": rel,
+            "is_dir": True,
+            "size": 0,
+            "disk_size": 0,
+            "compressed": False,
+            "algo": None,
+            "saved_bytes": 0,
+            "saved_pct": 0.0,
+            "mtime": stat.st_mtime,
+            "mime": "inode/directory",
+            "kind": "folder",
+        }
+
+    if compress.is_fmc_path(entry):
+        name = compress.logical_name(entry)
+        logical_rel = rel[:-len(compress.FMC_EXT)]
+        mime, kind = classify_file(Path(name))
+        try:
+            hdr = compress.read_fmc_header(entry)
+            size = hdr["original_size"]
+            disk_size = hdr["disk_size"]
+            algo = hdr["algo"]
+            saved_bytes = hdr["saved_bytes"]
+            saved_pct = hdr["saved_pct"]
+        except ValueError:
+            size = stat.st_size
+            disk_size = stat.st_size
+            algo = "fmc"
+            saved_bytes = 0
+            saved_pct = 0.0
+        return {
+            "name": name,
+            "path": logical_rel,
+            "is_dir": False,
+            "size": size,
+            "disk_size": disk_size,
+            "compressed": True,
+            "algo": algo,
+            "saved_bytes": saved_bytes,
+            "saved_pct": saved_pct,
+            "mtime": stat.st_mtime,
+            "mime": mime,
+            "kind": kind,
+        }
+
+    mime, kind = classify_file(entry)
     return {
         "name": entry.name,
         "path": rel,
-        "is_dir": is_dir,
-        "size": size,
+        "is_dir": False,
+        "size": stat.st_size,
+        "disk_size": stat.st_size,
+        "compressed": False,
+        "algo": None,
+        "saved_bytes": 0,
+        "saved_pct": 0.0,
         "mtime": stat.st_mtime,
         "mime": mime,
         "kind": kind,
@@ -106,7 +169,11 @@ def list_directory(storage_dir: Path, rel_path: str = "") -> list[dict]:
     target = resolve_safe_path(storage_dir, rel_path)
     if not target.exists() or not target.is_dir():
         raise FileNotFoundError("Folder not found")
-    items = [_item_info(storage_dir, p) for p in target.iterdir()]
+    items = [
+        _item_info(storage_dir, p)
+        for p in target.iterdir()
+        if not p.name.endswith(".famtmp")
+    ]
     items.sort(key=lambda item: (not item["is_dir"], item["name"].lower()))
     return items
 
@@ -124,19 +191,21 @@ def create_folder(storage_dir: Path, parent_rel: str, name: str) -> dict:
 
 
 def rename_item(storage_dir: Path, rel_path: str, new_name: str) -> dict:
-    src = resolve_safe_path(storage_dir, rel_path)
+    src = resolve_existing_path(storage_dir, rel_path)
     if src == storage_dir.resolve() or not src.exists():
         raise FileNotFoundError("Item not found")
     clean = sanitize_name(new_name)
-    dst = src.parent / clean
-    if dst.exists():
+    dst_logical = src.parent / clean
+    dst_fmc = src.parent / (clean + compress.FMC_EXT)
+    if dst_logical.exists() or dst_fmc.exists():
         raise FileExistsError("Destination name already exists")
+    dst = dst_fmc if (src.is_file() and compress.is_fmc_path(src)) else dst_logical
     src.rename(dst)
     return _item_info(storage_dir, dst)
 
 
 def move_item(storage_dir: Path, src_rel: str, dst_folder_rel: str) -> dict:
-    src = resolve_safe_path(storage_dir, src_rel)
+    src = resolve_existing_path(storage_dir, src_rel)
     dst_dir = resolve_safe_path(storage_dir, dst_folder_rel)
     if src == storage_dir.resolve() or not src.exists():
         raise FileNotFoundError("Source item not found")
@@ -144,15 +213,16 @@ def move_item(storage_dir: Path, src_rel: str, dst_folder_rel: str) -> dict:
         raise FileNotFoundError("Destination folder not found")
     if src.is_dir() and (dst_dir == src or src in dst_dir.parents):
         raise ValueError("Cannot move a folder into itself")
-    dst = dst_dir / src.name
-    if dst.exists():
+    base_name = compress.logical_name(src) if src.is_file() else src.name
+    if (dst_dir / base_name).exists() or (dst_dir / (base_name + compress.FMC_EXT)).exists():
         raise FileExistsError("An item with that name already exists in the destination folder")
+    dst = dst_dir / src.name
     shutil.move(str(src), str(dst))
     return _item_info(storage_dir, dst)
 
 
 def delete_item(storage_dir: Path, rel_path: str) -> None:
-    target = resolve_safe_path(storage_dir, rel_path)
+    target = resolve_existing_path(storage_dir, rel_path)
     if target == storage_dir.resolve() or not target.exists():
         raise FileNotFoundError("Item not found")
     if target.is_dir():
@@ -168,7 +238,10 @@ def search_files(storage_dir: Path, query: str, limit: int = 200) -> list[dict]:
     matches = []
     root = storage_dir.resolve()
     for p in root.rglob("*"):
-        if needle in p.name.lower():
+        if p.name.endswith(".famtmp"):
+            continue
+        disp_name = compress.logical_name(p) if p.is_file() else p.name
+        if needle in disp_name.lower():
             matches.append(_item_info(root, p))
             if len(matches) >= limit:
                 break
@@ -178,10 +251,29 @@ def search_files(storage_dir: Path, query: str, limit: int = 200) -> list[dict]:
 
 def disk_usage(storage_dir: Path) -> dict:
     root = storage_dir.resolve()
-    used_bytes = sum(p.stat().st_size for p in root.rglob("*") if p.is_file())
+    used_bytes = 0
+    logical_bytes = 0
+    compressed_files = 0
+    for p in root.rglob("*"):
+        if not p.is_file() or p.name.endswith(".famtmp"):
+            continue
+        sz = p.stat().st_size
+        used_bytes += sz
+        if compress.is_fmc_path(p):
+            try:
+                hdr = compress.read_fmc_header(p)
+                logical_bytes += hdr["original_size"]
+                compressed_files += 1
+            except ValueError:
+                logical_bytes += sz
+        else:
+            logical_bytes += sz
     du = shutil.disk_usage(root)
     return {
         "used_bytes": used_bytes,
+        "logical_bytes": logical_bytes,
+        "saved_bytes": max(0, logical_bytes - used_bytes),
+        "compressed_files": compressed_files,
         "disk_free_bytes": du.free,
         "disk_total_bytes": du.total,
     }
@@ -235,7 +327,7 @@ def save_chunk(uploads_dir: Path, upload_id: str, index: int, data: bytes) -> No
     tmp_path.replace(part_path)
 
 
-def complete_upload(uploads_dir: Path, storage_dir: Path, upload_id: str) -> dict:
+def complete_upload(uploads_dir: Path, storage_dir: Path, upload_id: str, compress_enabled: bool = True) -> dict:
     job_dir = resolve_safe_path(uploads_dir, upload_id)
     meta_path = job_dir / "meta.json"
     if not meta_path.exists():
@@ -250,22 +342,30 @@ def complete_upload(uploads_dir: Path, storage_dir: Path, upload_id: str) -> dic
         if not (job_dir / f"{idx}.part").exists():
             raise ValueError(f"Missing chunk {idx}")
 
-    final_path = unique_path(dst_dir, meta["filename"])
-    tmp_out = final_path.with_name(final_path.name + ".famtmp")
-    written = 0
-    try:
-        with tmp_out.open("wb") as out_f:
-            for idx in range(total_chunks):
-                chunk_bytes = (job_dir / f"{idx}.part").read_bytes()
-                out_f.write(chunk_bytes)
-                written += len(chunk_bytes)
-        if written != meta["total_size"]:
+    if compress_enabled and compress.should_try_compress(meta["filename"], meta["total_size"]):
+        buf = bytearray()
+        for idx in range(total_chunks):
+            buf.extend((job_dir / f"{idx}.part").read_bytes())
+        if len(buf) != meta["total_size"]:
             raise ValueError("Uploaded byte count mismatch")
-        tmp_out.replace(final_path)
-    except Exception:
-        if tmp_out.exists():
-            tmp_out.unlink()
-        raise
+        final_path = compress.write_maybe_compressed(dst_dir, meta["filename"], bytes(buf), enabled=True)
+    else:
+        final_path = unique_path(dst_dir, meta["filename"])
+        tmp_out = final_path.with_name(final_path.name + ".famtmp")
+        written = 0
+        try:
+            with tmp_out.open("wb") as out_f:
+                for idx in range(total_chunks):
+                    chunk_bytes = (job_dir / f"{idx}.part").read_bytes()
+                    out_f.write(chunk_bytes)
+                    written += len(chunk_bytes)
+            if written != meta["total_size"]:
+                raise ValueError("Uploaded byte count mismatch")
+            tmp_out.replace(final_path)
+        except Exception:
+            if tmp_out.exists():
+                tmp_out.unlink()
+            raise
 
     shutil.rmtree(job_dir, ignore_errors=True)
     return _item_info(storage_dir, final_path)
@@ -278,7 +378,7 @@ def list_gallery(storage_dir: Path) -> list[dict]:
     root = storage_dir.resolve()
     items = []
     for p in root.rglob("*"):
-        if p.is_file():
+        if p.is_file() and not p.name.endswith(".famtmp"):
             info = _item_info(root, p)
             if info["kind"] in ("image", "video"):
                 items.append(info)
@@ -287,10 +387,10 @@ def list_gallery(storage_dir: Path) -> list[dict]:
 
 
 def get_or_create_thumbnail(storage_dir: Path, thumbs_dir: Path, rel_path: str) -> Path:
-    src = resolve_safe_path(storage_dir, rel_path)
+    src = resolve_existing_path(storage_dir, rel_path)
     if not src.exists() or not src.is_file():
         raise FileNotFoundError("File not found")
-    _, kind = classify_file(src)
+    _, kind = classify_file(Path(compress.logical_name(src)))
     if kind != "image":
         raise ValueError("Thumbnails are only generated for images")
 
@@ -301,7 +401,8 @@ def get_or_create_thumbnail(storage_dir: Path, thumbs_dir: Path, rel_path: str) 
         return thumb_path
 
     tmp_thumb = thumbs_dir / f"{key}.tmp.jpg"
-    with Image.open(src) as img:
+    img_source = io.BytesIO(compress.decompress_file(src)) if compress.is_fmc_path(src) else src
+    with Image.open(img_source) as img:
         img = ImageOps.exif_transpose(img)
         if img.mode != "RGB":
             img = img.convert("RGB")

@@ -5,6 +5,7 @@
 ## Why FamDrive?
 
 - **One-command setup:** No MariaDB, Redis, or Docker stacks. Just Python + `python run.py`.
+- **Transparent Lossless Compression Engine (Zstd + SHA-256):** Automatically compresses compressible uploads (docs, CSVs, JSON, logs, PDFs, WAV, code) on your SSD using Zstandard (`.fmc`), skips already-compressed media (`.jpg`, `.mp4`, `.zip`), guarantees it never makes files bigger, and verifies SHA-256 bit-for-bit on retrieval.
 - **Built-in Cloudflare Tunnel (works from 5G & uni Wi-Fi):** Click **Start Remote Tunnel** in the UI or run `python run.py --remote`. Automatically downloads the official `cloudflared` binary on first use and gives your laptop a live HTTPS URL—zero Cloudflare account required.
 - **QR Phone Drop (no app needed):** Scan a single-use QR code to sign in on your phone and upload large photos/videos in **resumable 2 MB chunks** (survives flaky Wi-Fi, screen locks, and Cloudflare's 100 MB per-request cap).
 - **Mobile Photo & Video Gallery:** Auto-generated cached thumbnails and fast in-browser media previews.

@@ -73,6 +73,7 @@ async function boot() {
   const hashTab = window.location.hash.replace("#", "");
   const initialTab = ["files", "gallery", "drop", "shares", "vault"].includes(hashTab) ? hashTab : "files";
   await refreshStorage();
+  await refreshCompressionStatus();
   switchTab(initialTab);
 }
 
@@ -147,7 +148,40 @@ async function refreshStorage() {
   $("storage-label").textContent = `${fmtBytes(s.used_bytes)} in drive`;
   $("storage-bar").style.width = `${diskUsedPct}%`;
   $("storage-sub").textContent = `${fmtBytes(s.disk_free_bytes)} free on SSD`;
+  const savedEl = $("storage-saved");
+  if (s.saved_bytes > 0) {
+    savedEl.textContent = `Saved ${fmtBytes(s.saved_bytes)} compressed`;
+    savedEl.classList.remove("hidden");
+  } else {
+    savedEl.classList.add("hidden");
+  }
 }
+
+async function refreshCompressionStatus() {
+  const c = await api("/api/compression/status");
+  $("compress-toggle").checked = c.enabled;
+  $("compress-engine").textContent = c.engine;
+}
+
+$("compress-toggle").addEventListener("change", async (e) => {
+  const out = await api("/api/compression/toggle", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ enabled: e.target.checked }),
+  });
+  showToast(`Lossless compression ${out.enabled ? "enabled" : "paused"}`);
+});
+
+$("btn-optimize-existing").addEventListener("click", async () => {
+  const res = await api("/api/compression/optimize", { method: "POST" });
+  showToast(
+    res.compressed > 0
+      ? `Compressed ${res.compressed} file(s), saved ${fmtBytes(res.saved_bytes)}`
+      : "No extra savings found on existing files"
+  );
+  await refreshStorage();
+  if (state.activeTab === "files") loadFiles(state.currentPath);
+});
 
 // --- Files & Resumable Uploads ---
 
@@ -185,12 +219,19 @@ function renderFileList(items) {
     const row = document.createElement("div");
     row.className = "file-row";
     const badge = item.is_dir ? "DIR" : item.kind.slice(0, 3).toUpperCase();
-    const meta = item.is_dir ? "Folder" : fmtBytes(item.size);
+    const meta = item.is_dir
+      ? "Folder"
+      : item.compressed
+        ? `${fmtBytes(item.size)} (${fmtBytes(item.disk_size)} on SSD)`
+        : fmtBytes(item.size);
+    const compPill = item.compressed
+      ? `<span class="pill green" style="margin-left:0.4rem">-${item.saved_pct}% ${esc(item.algo)}</span>`
+      : "";
     row.innerHTML = `
       <div class="file-main">
         <span class="file-icon ${item.is_dir ? "folder" : ""}">${esc(badge)}</span>
         <div style="min-width:0;">
-          <div class="file-name">${esc(item.name)}</div>
+          <div class="file-name">${esc(item.name)}${compPill}</div>
           <div class="muted tiny">${esc(meta)}</div>
         </div>
       </div>

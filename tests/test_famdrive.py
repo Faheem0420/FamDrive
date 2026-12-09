@@ -1,5 +1,6 @@
 """End-to-end API tests for FamDrive v1 (runs in an isolated temp directory)."""
 import io
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -306,6 +307,108 @@ class FamDriveTests(unittest.TestCase):
         pair_local = self.client.post("/api/auth/pair-token").json()
         self.assertTrue(pair_local["url"].startswith("http://"))
         self.assertNotIn("trycloudflare.com", pair_local["url"])
+
+    def test_lossless_compression_engine(self):
+        self._setup_and_login()
+        self.client.post("/api/folders", json={"parent": "", "name": "Docs"})
+        self.client.post("/api/folders", json={"parent": "", "name": "Moved"})
+
+        # 1. Highly compressible ~50 KB CSV via simple upload -> stored as .fmc
+        csv_bytes = (b"id,name,city,score\n1,Faheem,Dubai,99.5\n" * 1400)
+        up = self.client.post(
+            "/api/upload/simple",
+            data={"folder": "Docs"},
+            files={"file": ("report.csv", csv_bytes, "text/csv")},
+        )
+        self.assertEqual(up.status_code, 200)
+        info = up.json()
+        self.assertEqual(info["name"], "report.csv")
+        self.assertEqual(info["path"], "Docs/report.csv")
+        self.assertTrue(info["compressed"])
+        self.assertEqual(info["size"], len(csv_bytes))
+        self.assertLess(info["disk_size"], len(csv_bytes) * 0.3)
+        self.assertTrue((self.base / "storage" / "Docs" / "report.csv.fmc").exists())
+        self.assertFalse((self.base / "storage" / "Docs" / "report.csv").exists())
+
+        # Also test chunked upload compression
+        log_bytes = (b"2026-12-09 INFO FamDrive heartbeat ok\n" * 400)
+        init = self.client.post(
+            "/api/upload/init",
+            json={"folder": "Docs", "filename": "server.log", "total_size": len(log_bytes)},
+        ).json()
+        self.client.put(f"/api/upload/chunk/{init['upload_id']}/0", content=log_bytes)
+        done = self.client.post(f"/api/upload/complete/{init['upload_id']}").json()
+        self.assertTrue(done["compressed"])
+        self.assertEqual(done["size"], len(log_bytes))
+        self.assertEqual(self.client.get("/api/download", params={"path": "Docs/server.log"}).content, log_bytes)
+
+        # 2. Incompressible random bytes & PNG stored raw (no .fmc bloat)
+        rnd = os.urandom(8192)
+        up_rnd = self.client.post(
+            "/api/upload/simple",
+            data={"folder": "Docs"},
+            files={"file": ("random.bin", rnd, "application/octet-stream")},
+        ).json()
+        self.assertFalse(up_rnd["compressed"])
+        self.assertTrue((self.base / "storage" / "Docs" / "random.bin").exists())
+        self.assertFalse((self.base / "storage" / "Docs" / "random.bin.fmc").exists())
+
+        img_buf = io.BytesIO()
+        Image.new("RGB", (600, 400), color=(20, 180, 90)).save(img_buf, format="PNG")
+        up_png = self.client.post(
+            "/api/upload/simple",
+            data={"folder": "Docs"},
+            files={"file": ("pic.png", img_buf.getvalue(), "image/png")},
+        ).json()
+        self.assertFalse(up_png["compressed"])
+
+        # 3. Transparent search, rename, move, share, and bit-for-bit download
+        found = self.client.get("/api/search", params={"q": "report.csv"}).json()["items"]
+        self.assertEqual([f["path"] for f in found], ["Docs/report.csv"])
+
+        ren = self.client.post("/api/files/rename", json={"path": "Docs/report.csv", "new_name": "final.csv"}).json()
+        self.assertEqual(ren["name"], "final.csv")
+        self.assertTrue(ren["compressed"])
+
+        mv = self.client.post("/api/files/move", json={"src": "Docs/final.csv", "dst_folder": "Moved"}).json()
+        self.assertEqual(mv["path"], "Moved/final.csv")
+
+        dl = self.client.get("/api/download", params={"path": "Moved/final.csv"})
+        self.assertEqual(dl.status_code, 200)
+        self.assertEqual(dl.content, csv_bytes)
+
+        share = self.client.post(
+            "/api/shares",
+            json={"kind": "download", "target_path": "Moved/final.csv", "label": "Final CSV"},
+        ).json()
+        guest = TestClient(self.app)
+        sdl = guest.post(f"/api/public/share/{share['id']}/download", json={})
+        self.assertEqual(sdl.status_code, 200)
+        self.assertEqual(sdl.content, csv_bytes)
+
+        # 4. Toggle OFF stores raw; Optimize compresses retroactively
+        self.assertFalse(self.client.post("/api/compression/toggle", json={"enabled": False}).json()["enabled"])
+        raw_up = self.client.post(
+            "/api/upload/simple",
+            data={"folder": "Docs"},
+            files={"file": ("notes.txt", b"hello famdrive " * 500, "text/plain")},
+        ).json()
+        self.assertFalse(raw_up["compressed"])
+        self.assertTrue((self.base / "storage" / "Docs" / "notes.txt").exists())
+
+        opt = self.client.post("/api/compression/optimize").json()
+        self.assertEqual(opt["compressed"], 1)
+        self.assertGreater(opt["saved_bytes"], 0)
+        self.assertTrue((self.base / "storage" / "Docs" / "notes.txt.fmc").exists())
+        self.assertGreater(self.client.get("/api/storage").json()["saved_bytes"], 0)
+
+        # 5. Tampering with .fmc payload triggers SHA-256 integrity error instead of silent corruption
+        fmc_path = self.base / "storage" / "Moved" / "final.csv.fmc"
+        tampered = bytearray(fmc_path.read_bytes())
+        tampered[-1] ^= 0xFF
+        fmc_path.write_bytes(bytes(tampered))
+        bad = self.client.get("/api/download", params={"path": "Moved/final.csv"})
+        self.assertEqual(bad.status_code, 500)
 
 
 if __name__ == "__main__":

@@ -2,9 +2,10 @@
 from pathlib import Path
 import secrets
 import time
+from . import compress
 from .auth import hash_secret, verify_secret
 from .db import Database
-from .files import resolve_safe_path, unique_path
+from .files import resolve_existing_path, resolve_safe_path
 
 
 class ShareError(Exception):
@@ -28,7 +29,7 @@ def create_share(
 ) -> dict:
     if kind not in ("download", "drop"):
         raise ValueError("Share kind must be 'download' or 'drop'")
-    resolved = resolve_safe_path(storage_dir, target_path)
+    resolved = resolve_existing_path(storage_dir, target_path)
     if not resolved.exists():
         raise FileNotFoundError("Target path not found")
     if kind == "download" and not resolved.is_file():
@@ -43,7 +44,7 @@ def create_share(
     if max_downloads is not None:
         max_downloads = max(1, int(max_downloads))
     clean_target = target_path.replace("\\", "/").strip("/")
-    clean_label = label.strip() or (resolved.name if clean_target else "Home Folder")
+    clean_label = label.strip() or (compress.logical_name(resolved) if clean_target else "Home Folder")
 
     db.execute(
         "INSERT INTO shares(id, kind, target_path, label, passcode_hash, max_downloads, download_count, created_at, expires_at) "
@@ -81,7 +82,7 @@ def get_public_share_meta(db: Database, storage_dir: Path, share_id: str) -> dic
     expired = bool(row["expires_at"] and row["expires_at"] <= now)
     exhausted = bool(row["max_downloads"] and row["download_count"] >= row["max_downloads"])
     try:
-        target = resolve_safe_path(storage_dir, row["target_path"])
+        target = resolve_existing_path(storage_dir, row["target_path"])
         exists = target.exists()
     except ValueError:
         exists = False
@@ -130,7 +131,7 @@ def authorize_download(db: Database, storage_dir: Path, share_id: str, passcode:
             raise ShareError(400, "This link is an upload drop link, not a download")
         if row["max_downloads"] is not None and row["download_count"] >= row["max_downloads"]:
             raise ShareError(410, "Download limit reached (burn-after-reading)")
-        target = resolve_safe_path(storage_dir, row["target_path"])
+        target = resolve_existing_path(storage_dir, row["target_path"])
         if not target.exists() or not target.is_file():
             raise ShareError(404, "Shared file no longer exists")
         db.conn.execute("UPDATE shares SET download_count = download_count + 1 WHERE id = ?", (share_id,))
@@ -145,6 +146,7 @@ def save_drop_upload(
     passcode: str | None,
     filename: str,
     raw_bytes: bytes,
+    compress_enabled: bool = True,
 ) -> dict:
     row = db.fetchone("SELECT * FROM shares WHERE id = ?", (share_id,))
     _check_share_access(row, passcode)
@@ -154,7 +156,6 @@ def save_drop_upload(
     if not target_dir.exists() or not target_dir.is_dir():
         raise ShareError(404, "Drop folder no longer exists")
 
-    dst = unique_path(target_dir, filename)
-    dst.write_bytes(raw_bytes)
+    dst = compress.write_maybe_compressed(target_dir, filename, raw_bytes, enabled=compress_enabled)
     db.execute("UPDATE shares SET download_count = download_count + 1 WHERE id = ?", (share_id,))
-    return {"saved_as": dst.name, "size": len(raw_bytes)}
+    return {"saved_as": compress.logical_name(dst), "size": len(raw_bytes)}
