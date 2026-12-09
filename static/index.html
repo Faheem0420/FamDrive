@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>FamCloud — Personal Cloud</title>
+  <title>FamCloud</title>
   <link rel="icon" type="image/png" href="/static/assets/favicon.png">
   <link rel="stylesheet" href="/static/style.css">
 </head>
@@ -151,7 +151,7 @@
           Your Personal Cloud,<br>
           <span class="sky-hero-italic">store, stream, access</span> Anywhere
         </h1>
-        <p class="sky-hero-sub">Keep your photos, videos, and private files safely on your own computer — accessible from any phone.</p>
+        <p class="sky-hero-sub">Store your photos, videos, and files on your computer and open them from any phone.</p>
       </div>
 
       <div class="auth-card">
@@ -162,7 +162,7 @@
         <div id="setup-panel" class="hidden stack">
           <div>
             <h2>Create your drive password</h2>
-            <p class="muted small">First-time setup. No account or subscription needed — everything stays on this computer.</p>
+            <p class="muted small">First-time setup. No account or subscription needed. Everything stays on this computer.</p>
           </div>
           <form id="setup-form" class="stack">
             <input type="password" id="setup-pw" placeholder="Choose a password (min 8 chars)" minlength="8" required>
@@ -177,7 +177,7 @@
         <div id="login-panel" class="hidden stack">
           <div>
             <h2>Welcome back</h2>
-            <p class="muted small">Enter your password to access your private FamCloud drive.</p>
+            <p class="muted small">Enter your password to open your FamCloud drive.</p>
           </div>
           <form id="login-form" class="stack">
             <div class="input-wrap">
@@ -191,7 +191,7 @@
               <svg class="icon"><use href="#ic-arrow-r"/></svg>
             </button>
           </form>
-          <p class="subtle-text tiny">Forgot password? Ask the computer owner to run the password reset command on the host laptop.</p>
+          <p class="subtle-text tiny">Forgot password? Reset it directly from the computer running FamCloud.</p>
         </div>
 
         <p id="auth-error" class="error-text mt-xs hidden"></p>
@@ -201,6 +201,7 @@
         </div>
       </div>
     </div>
+    <div class="sky-version-overlay">FamCloud v1</div>
   </div>
 
   <!-- Main Authenticated Application Shell -->
@@ -533,7 +534,7 @@
           </div>
           <div class="row-gap">
             <button id="btn-print-recovery" class="btn ghost" type="button">Print Recovery Card</button>
-            <button id="btn-recovery-done" class="btn primary" type="button">I Saved It — Open Vault</button>
+            <button id="btn-recovery-done" class="btn primary" type="button">I Saved It, Open Vault</button>
           </div>
         </div>
 

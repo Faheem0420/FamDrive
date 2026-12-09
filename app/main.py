@@ -732,7 +732,7 @@ def create_app(
         resp = HTMLResponse(
             "<!DOCTYPE html><html lang='en'><head><meta charset='UTF-8'>"
             "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-            "<title>Pair Device — FamCloud</title>"
+            "<title>Pair Device | FamCloud</title>"
             "<link rel='icon' type='image/png' href='/static/assets/favicon.png'>"
             "<link rel='stylesheet' href='/static/style.css'></head>"
             "<body class='pair-page luminous-sky'>"
@@ -741,7 +741,7 @@ def create_app(
             "<img src='/static/assets/logo-full.webp' class='pair-logo' alt='FamCloud'>"
             "<div class='pair-badge'>One-Time Phone Login</div>"
             "<h2 class='pair-title'>Pair This Phone</h2>"
-            "<p class='pair-desc'>Tap below to authorize this device onto your private FamCloud drive without typing your password.</p>"
+            "<p class='pair-desc'>Tap below to sign this phone into your FamCloud drive without typing your password.</p>"
             f"<form method='POST' action='/pair/{safe_token}'>"
             f"<input type='hidden' name='csrf_token' value='{pair_csrf}'>"
             "<button type='submit' class='pair-btn'>Sign In to FamCloud</button>"
@@ -768,7 +768,7 @@ def create_app(
             resp = HTMLResponse(
                 "<!DOCTYPE html><html lang='en'><head><meta charset='UTF-8'>"
                 "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-                "<title>Pairing Failed — FamCloud</title>"
+                "<title>Pairing Failed | FamCloud</title>"
                 "<link rel='icon' type='image/png' href='/static/assets/favicon.png'>"
                 "<link rel='stylesheet' href='/static/style.css'></head>"
                 "<body class='pair-page luminous-sky'>"
@@ -786,7 +786,7 @@ def create_app(
             resp = HTMLResponse(
                 "<!DOCTYPE html><html lang='en'><head><meta charset='UTF-8'>"
                 "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-                "<title>Link Expired — FamCloud</title>"
+                "<title>Link Expired | FamCloud</title>"
                 "<link rel='icon' type='image/png' href='/static/assets/favicon.png'>"
                 "<link rel='stylesheet' href='/static/style.css'></head>"
                 "<body class='pair-page luminous-sky'>"

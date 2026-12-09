@@ -411,6 +411,7 @@ input[type="number"]:focus {
 .share-page,
 .pair-page {
   min-height: 100vh;
+  min-height: 100dvh;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -419,15 +420,36 @@ input[type="number"]:focus {
   position: relative;
 }
 
+.auth-screen {
+  justify-content: space-between;
+  padding: 1.5rem 1rem 1rem;
+}
+
 .auth-hero-wrap {
   position: relative;
   z-index: 1;
   width: 100%;
   max-width: 960px;
+  margin: auto 0;
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 1.5rem;
+}
+
+.sky-version-overlay {
+  position: relative;
+  z-index: 1;
+  margin-top: 1.25rem;
+  padding: 0.25rem 0.75rem;
+  border-radius: 999px;
+  background: rgba(22, 34, 77, 0.28);
+  backdrop-filter: blur(10px);
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  color: rgba(255, 255, 255, 0.94);
+  font-size: 0.72rem;
+  font-weight: 500;
+  letter-spacing: 0.02em;
 }
 
 .sky-mini-nav {

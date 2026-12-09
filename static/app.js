@@ -751,7 +751,7 @@ $("btn-upload-pause").addEventListener("click", () => {
   if (!uploadCtrl.paused) {
     uploadCtrl.paused = true;
     $("btn-upload-pause").textContent = "Resume";
-    $("upload-status-text").textContent = "Paused — click Resume to continue";
+    $("upload-status-text").textContent = "Paused. Click Resume to continue.";
     if (uploadCtrl.abortController) uploadCtrl.abortController.abort();
   } else {
     uploadCtrl.paused = false;
@@ -984,7 +984,7 @@ async function loadPairQr() {
   const warnEl = $("lan-http-warn");
   if (data.lan_reachable === false && activeBase.startsWith("http://")) {
     warnEl.textContent =
-      "Local-only mode is on — phones on Wi-Fi can't connect yet. Turn on Remote Access or restart normally.";
+      "Local-only mode is on, so phones on Wi-Fi can't connect yet. Turn on Remote Access or restart normally.";
     warnEl.classList.remove("hidden");
   } else if (activeBase.startsWith("http://")) {
     warnEl.textContent =
