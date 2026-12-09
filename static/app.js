@@ -82,11 +82,14 @@ function applyTheme(theme) {
     /* ignore storage disabled */
   }
   const isDark = mode === "dark";
+  const themeLabel = isDark ? "Switch to light theme" : "Switch to dark theme";
+  const deskBtn = $("btn-theme-desktop");
+  const mobBtn = $("btn-theme-mobile");
   const deskIcon = $("theme-desktop-icon");
-  const deskLabel = $("theme-desktop-label");
   const mobIcon = $("theme-mobile-icon");
+  if (deskBtn) deskBtn.setAttribute("aria-label", themeLabel);
+  if (mobBtn) mobBtn.setAttribute("aria-label", themeLabel);
   if (deskIcon) deskIcon.innerHTML = `<use href="#${isDark ? "ic-sun" : "ic-moon"}"/>`;
-  if (deskLabel) deskLabel.textContent = isDark ? "Light Mode" : "Dark Mode";
   if (mobIcon) mobIcon.innerHTML = `<use href="#${isDark ? "ic-sun" : "ic-moon"}"/>`;
 }
 
