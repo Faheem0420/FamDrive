@@ -13,7 +13,8 @@ function esc(str) {
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 }
 
 function fmtBytes(bytes) {
@@ -37,7 +38,8 @@ function showToast(msg) {
 }
 
 async function api(url, opts = {}) {
-  const res = await fetch(url, opts);
+  const headers = { ...(opts.headers || {}), "X-FamDrive-CSRF": "1" };
+  const res = await fetch(url, { ...opts, headers });
   if (res.status === 401 && !url.startsWith("/api/auth/") && !url.startsWith("/api/vault/")) {
     await boot();
     throw new Error("Session expired");
@@ -330,6 +332,7 @@ async function uploadChunkWithRetry(uploadId, index, blob, attempts = 3) {
   for (let i = 0; i < attempts; i++) {
     const res = await fetch(`/api/upload/chunk/${uploadId}/${index}`, {
       method: "PUT",
+      headers: { "X-FamDrive-CSRF": "1" },
       body: blob,
     });
     if (res.ok) return;

@@ -1,4 +1,4 @@
-"""File operations, resumable chunked uploads, search, and gallery thumbnails."""
+"""File operations, O(1)-RAM resumable chunked uploads, search, and gallery thumbnails."""
 import hashlib
 import io
 import json
@@ -6,9 +6,21 @@ import math
 import mimetypes
 from pathlib import Path
 import shutil
+import time
 from PIL import Image, ImageOps
 
 from . import compress
+
+Image.MAX_IMAGE_PIXELS = 25_000_000
+
+MAX_UPLOAD_BYTES = 50 * 1024**3  # 50 GiB cap
+UPLOAD_TTL_SECONDS = 86400
+
+WINDOWS_RESERVED_NAMES = {
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".heic", ".avif"}
 VIDEO_EXTS = {".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v"}
@@ -27,8 +39,8 @@ EXTRA_MIMES = {
 
 
 def resolve_safe_path(root: Path, rel_path: str = "") -> Path:
-    """Resolve `rel_path` strictly within `root`, blocking traversal attacks."""
-    if "\x00" in rel_path:
+    """Resolve `rel_path` strictly within `root`, blocking traversal and symlink escapes."""
+    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in rel_path):
         raise ValueError("Invalid path")
     clean = rel_path.replace("\\", "/").strip("/")
     root_resolved = root.resolve()
@@ -56,11 +68,18 @@ def resolve_existing_path(storage_dir: Path, rel_path: str = "") -> Path:
     return target
 
 
-def sanitize_name(name: str) -> str:
-    """Validate a single file or folder name without path separators."""
-    cleaned = Path(name.replace("\\", "/")).name.strip()
-    if not cleaned or cleaned in (".", "..") or "/" in cleaned or "\\" in cleaned or ":" in cleaned or "\x00" in cleaned:
+def sanitize_name(name: str, strip_fmc: bool = True) -> str:
+    """Validate a single file/folder name against traversal, control chars, and Windows traps."""
+    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in name):
+        raise ValueError("Invalid control characters in file name")
+    cleaned = Path(name.replace("\\", "/")).name.strip().rstrip(". ")
+    if strip_fmc:
+        cleaned = compress.strip_fmc_suffixes(cleaned).rstrip(". ")
+    if not cleaned or cleaned in (".", "..") or "/" in cleaned or "\\" in cleaned or ":" in cleaned:
         raise ValueError("Invalid file or folder name")
+    stem_upper = Path(cleaned).stem.upper()
+    if cleaned.upper() in WINDOWS_RESERVED_NAMES or stem_upper in WINDOWS_RESERVED_NAMES:
+        raise ValueError("Reserved file name is not allowed")
     return cleaned
 
 
@@ -99,8 +118,7 @@ def classify_file(path: Path) -> tuple[str, str]:
 def _item_info(storage_root: Path, entry: Path) -> dict:
     stat = entry.stat()
     rel = entry.resolve().relative_to(storage_root.resolve()).as_posix()
-    is_dir = entry.is_dir()
-    if is_dir:
+    if entry.is_dir():
         return {
             "name": entry.name,
             "path": rel,
@@ -172,7 +190,7 @@ def list_directory(storage_dir: Path, rel_path: str = "") -> list[dict]:
     items = [
         _item_info(storage_dir, p)
         for p in target.iterdir()
-        if not p.name.endswith(".famtmp")
+        if not p.is_symlink() and not p.name.endswith(".famtmp")
     ]
     items.sort(key=lambda item: (not item["is_dir"], item["name"].lower()))
     return items
@@ -222,6 +240,18 @@ def move_item(storage_dir: Path, src_rel: str, dst_folder_rel: str) -> dict:
 
 
 def delete_item(storage_dir: Path, rel_path: str) -> None:
+    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in rel_path):
+        raise ValueError("Invalid path")
+    clean = rel_path.replace("\\", "/").strip("/")
+    parts = [p for p in clean.split("/") if p]
+    for part in parts:
+        if part in (".", "..") or ":" in part:
+            raise ValueError("Path traversal is not allowed")
+    raw_target = storage_dir.resolve().joinpath(*parts) if parts else storage_dir.resolve()
+    if raw_target.is_symlink():
+        raw_target.unlink()
+        return
+
     target = resolve_existing_path(storage_dir, rel_path)
     if target == storage_dir.resolve() or not target.exists():
         raise FileNotFoundError("Item not found")
@@ -238,7 +268,7 @@ def search_files(storage_dir: Path, query: str, limit: int = 200) -> list[dict]:
     matches = []
     root = storage_dir.resolve()
     for p in root.rglob("*"):
-        if p.name.endswith(".famtmp"):
+        if p.is_symlink() or p.name.endswith(".famtmp"):
             continue
         disp_name = compress.logical_name(p) if p.is_file() else p.name
         if needle in disp_name.lower():
@@ -255,7 +285,7 @@ def disk_usage(storage_dir: Path) -> dict:
     logical_bytes = 0
     compressed_files = 0
     for p in root.rglob("*"):
-        if not p.is_file() or p.name.endswith(".famtmp"):
+        if p.is_symlink() or not p.is_file() or p.name.endswith(".famtmp"):
             continue
         sz = p.stat().st_size
         used_bytes += sz
@@ -282,12 +312,31 @@ def disk_usage(storage_dir: Path) -> dict:
 # --- Resumable chunked uploads ---
 
 
-def init_upload(uploads_dir: Path, folder: str, filename: str, total_size: int, chunk_size: int) -> dict:
+def _prune_stale_uploads(uploads_dir: Path) -> None:
+    cutoff = time.time() - UPLOAD_TTL_SECONDS
+    for entry in uploads_dir.iterdir():
+        if entry.is_dir():
+            try:
+                if entry.stat().st_mtime < cutoff:
+                    shutil.rmtree(entry, ignore_errors=True)
+            except OSError:
+                pass
+
+
+def init_upload(
+    uploads_dir: Path,
+    folder: str,
+    filename: str,
+    total_size: int,
+    chunk_size: int,
+    session_scope: str = "",
+) -> dict:
+    _prune_stale_uploads(uploads_dir)
     clean_name = sanitize_name(filename)
     clean_folder = folder.replace("\\", "/").strip("/")
-    if total_size < 0 or chunk_size <= 0:
+    if total_size < 0 or total_size > MAX_UPLOAD_BYTES or chunk_size <= 0:
         raise ValueError("Invalid size or chunk_size")
-    key_raw = f"{clean_folder}\n{clean_name}\n{total_size}\n{chunk_size}".encode("utf-8")
+    key_raw = f"{session_scope}\n{clean_folder}\n{clean_name}\n{total_size}\n{chunk_size}".encode("utf-8")
     upload_id = hashlib.sha256(key_raw).hexdigest()[:24]
     job_dir = uploads_dir / upload_id
     job_dir.mkdir(parents=True, exist_ok=True)
@@ -304,11 +353,17 @@ def init_upload(uploads_dir: Path, folder: str, filename: str, total_size: int, 
     meta_path.write_text(json.dumps(meta), encoding="utf-8")
 
     uploaded = []
-    for idx in range(total_chunks):
-        part = job_dir / f"{idx}.part"
-        expected_len = chunk_size if idx < total_chunks - 1 else (total_size - idx * chunk_size)
-        if part.exists() and part.stat().st_size == expected_len:
-            uploaded.append(idx)
+    for part in job_dir.iterdir():
+        if part.is_file() and part.name.endswith(".part"):
+            try:
+                idx = int(part.stem)
+            except ValueError:
+                continue
+            if 0 <= idx < total_chunks:
+                expected_len = chunk_size if idx < total_chunks - 1 else (total_size - idx * chunk_size)
+                if part.stat().st_size == expected_len:
+                    uploaded.append(idx)
+    uploaded.sort()
     meta["uploaded_chunks"] = uploaded
     return meta
 
@@ -321,10 +376,33 @@ def save_chunk(uploads_dir: Path, upload_id: str, index: int, data: bytes) -> No
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
     if index < 0 or index >= meta["total_chunks"]:
         raise ValueError("Chunk index out of range")
+    if len(data) > meta["chunk_size"]:
+        raise ValueError("Chunk exceeds configured chunk_size")
     part_path = job_dir / f"{index}.part"
     tmp_path = job_dir / f"{index}.part.tmp"
     tmp_path.write_bytes(data)
     tmp_path.replace(part_path)
+
+
+def _iter_parts(job_dir: Path, total_chunks: int):
+    for idx in range(total_chunks):
+        yield (job_dir / f"{idx}.part").read_bytes()
+
+
+def _probe_parts(job_dir: Path, total_chunks: int, total_size: int) -> bool:
+    if total_chunks == 0:
+        return False
+    first = (job_dir / "0.part").read_bytes()
+    if compress._looks_already_compressed(first[:32]):
+        return False
+    if total_size <= 128 * 1024:
+        return True
+    slices = [first[:32768]]
+    if total_chunks > 1:
+        mid_idx = total_chunks // 2
+        slices.append((job_dir / f"{mid_idx}.part").read_bytes()[:32768])
+        slices.append((job_dir / f"{total_chunks - 1}.part").read_bytes()[-32768:])
+    return compress.probe_compressible_bytes(b"".join(slices))
 
 
 def complete_upload(uploads_dir: Path, storage_dir: Path, upload_id: str, compress_enabled: bool = True) -> dict:
@@ -342,21 +420,41 @@ def complete_upload(uploads_dir: Path, storage_dir: Path, upload_id: str, compre
         if not (job_dir / f"{idx}.part").exists():
             raise ValueError(f"Missing chunk {idx}")
 
+    base_path = unique_path(dst_dir, meta["filename"])
+    final_path = None
+
     if compress_enabled and compress.should_try_compress(meta["filename"], meta["total_size"]):
-        buf = bytearray()
-        for idx in range(total_chunks):
-            buf.extend((job_dir / f"{idx}.part").read_bytes())
-        if len(buf) != meta["total_size"]:
-            raise ValueError("Uploaded byte count mismatch")
-        final_path = compress.write_maybe_compressed(dst_dir, meta["filename"], bytes(buf), enabled=True)
-    else:
-        final_path = unique_path(dst_dir, meta["filename"])
+        if compress._is_jpeg_name(meta["filename"]):
+            raw = b"".join(_iter_parts(job_dir, total_chunks))
+            if len(raw) != meta["total_size"]:
+                raise ValueError("Uploaded byte count mismatch")
+            final_path = compress.write_maybe_compressed(dst_dir, base_path.name, raw, enabled=True)
+        elif _probe_parts(job_dir, total_chunks, meta["total_size"]):
+            fmc_path = base_path.with_name(base_path.name + compress.FMC_EXT)
+            tmp_fmc = fmc_path.with_name(fmc_path.name + ".famtmp")
+            try:
+                did_compress, info = compress.compress_stream_to_fmc(
+                    _iter_parts(job_dir, total_chunks), meta["total_size"], tmp_fmc, base_path.name
+                )
+                if info["original_size"] != meta["total_size"]:
+                    raise ValueError("Uploaded byte count mismatch")
+                if did_compress:
+                    tmp_fmc.replace(fmc_path)
+                    final_path = fmc_path
+                elif tmp_fmc.exists():
+                    tmp_fmc.unlink()
+            except Exception:
+                if tmp_fmc.exists():
+                    tmp_fmc.unlink()
+                raise
+
+    if final_path is None:
+        final_path = base_path
         tmp_out = final_path.with_name(final_path.name + ".famtmp")
         written = 0
         try:
             with tmp_out.open("wb") as out_f:
-                for idx in range(total_chunks):
-                    chunk_bytes = (job_dir / f"{idx}.part").read_bytes()
+                for chunk_bytes in _iter_parts(job_dir, total_chunks):
                     out_f.write(chunk_bytes)
                     written += len(chunk_bytes)
             if written != meta["total_size"]:
@@ -378,7 +476,7 @@ def list_gallery(storage_dir: Path) -> list[dict]:
     root = storage_dir.resolve()
     items = []
     for p in root.rglob("*"):
-        if p.is_file() and not p.name.endswith(".famtmp"):
+        if not p.is_symlink() and p.is_file() and not p.name.endswith(".famtmp"):
             info = _item_info(root, p)
             if info["kind"] in ("image", "video"):
                 items.append(info)
@@ -390,7 +488,10 @@ def get_or_create_thumbnail(storage_dir: Path, thumbs_dir: Path, rel_path: str) 
     src = resolve_existing_path(storage_dir, rel_path)
     if not src.exists() or not src.is_file():
         raise FileNotFoundError("File not found")
-    _, kind = classify_file(Path(compress.logical_name(src)))
+    logical_p = Path(compress.logical_name(src))
+    if logical_p.suffix.lower() == ".svg":
+        raise ValueError("Thumbnails are not generated for SVG images")
+    _, kind = classify_file(logical_p)
     if kind != "image":
         raise ValueError("Thumbnails are only generated for images")
 
@@ -403,6 +504,8 @@ def get_or_create_thumbnail(storage_dir: Path, thumbs_dir: Path, rel_path: str) 
     tmp_thumb = thumbs_dir / f"{key}.tmp.jpg"
     img_source = io.BytesIO(compress.decompress_file(src)) if compress.is_fmc_path(src) else src
     with Image.open(img_source) as img:
+        if img.size[0] * img.size[1] > Image.MAX_IMAGE_PIXELS:
+            raise ValueError("Image resolution exceeds thumbnail limit")
         img = ImageOps.exif_transpose(img)
         if img.mode != "RGB":
             img = img.convert("RGB")

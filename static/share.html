@@ -49,7 +49,7 @@
   </div>
 
   <script>
-    const shareId = window.location.pathname.split("/").pop();
+    const shareId = window.location.pathname.replace(/\/+$/, "").split("/").pop();
     const loadingEl = document.getElementById("share-loading");
     const errBox = document.getElementById("share-error-box");
     const activeBox = document.getElementById("share-active-box");
@@ -113,13 +113,15 @@
       }
       const blob = await res.blob();
       const cd = res.headers.get("Content-Disposition") || "";
-      const match = cd.match(/filename="([^"]+)"/);
-      const name = match ? match[1] : meta.label || "download";
+      const utf8Match = cd.match(/filename\*=UTF-8''([^;\s]+)/i);
+      const asciiMatch = cd.match(/filename="([^"]+)"/);
+      const name = utf8Match ? decodeURIComponent(utf8Match[1]) : (asciiMatch ? asciiMatch[1] : meta.label || "download");
       const a = document.createElement("a");
-      a.href = URL.createObjectURL(blob);
+      const blobUrl = URL.createObjectURL(blob);
+      a.href = blobUrl;
       a.download = name;
       a.click();
-      URL.revokeObjectURL(a.href);
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 5000);
       showStatus("Download started!", false);
       if (meta.downloads_left === 1) {
         setTimeout(() => window.location.reload(), 1200);

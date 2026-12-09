@@ -1,4 +1,5 @@
 """Public download links, burn-after-reading links, and upload-only Drop Links."""
+import math
 from pathlib import Path
 import secrets
 import time
@@ -37,12 +38,24 @@ def create_share(
     if kind == "drop" and not resolved.is_dir():
         raise ValueError("Drop share target must be a folder")
 
-    share_id = secrets.token_urlsafe(10)
-    now = time.time()
-    expires_at = (now + float(expires_hours) * 3600.0) if expires_hours else None
-    passcode_hash = hash_secret(passcode) if passcode else None
+    expires_at = None
+    if expires_hours is not None:
+        if not math.isfinite(expires_hours) or expires_hours <= 0:
+            raise ValueError("expires_hours must be a positive number")
+        expires_at = time.time() + float(expires_hours) * 3600.0
+
+    if passcode:
+        if len(passcode) > 1024:
+            raise ValueError("Passcode too long")
+        passcode_hash = hash_secret(passcode)
+    else:
+        passcode_hash = None
+
     if max_downloads is not None:
         max_downloads = max(1, int(max_downloads))
+
+    share_id = secrets.token_urlsafe(10)
+    now = time.time()
     clean_target = target_path.replace("\\", "/").strip("/")
     clean_label = label.strip() or (compress.logical_name(resolved) if clean_target else "Home Folder")
 
@@ -122,21 +135,37 @@ def _check_share_access(row: dict | None, passcode: str | None) -> dict:
 
 
 def authorize_download(db: Database, storage_dir: Path, share_id: str, passcode: str | None = None) -> Path:
+    row = db.fetchone("SELECT * FROM shares WHERE id = ?", (share_id,))
+    _check_share_access(row, passcode)
+    if row["kind"] != "download":
+        raise ShareError(400, "This link is an upload drop link, not a download")
+    target = resolve_existing_path(storage_dir, row["target_path"])
+    if not target.exists() or not target.is_file():
+        raise ShareError(404, "Shared file no longer exists")
+
     with db.lock:
-        cur = db.conn.execute("SELECT * FROM shares WHERE id = ?", (share_id,))
-        row = cur.fetchone()
-        row = dict(row) if row is not None else None
-        _check_share_access(row, passcode)
-        if row["kind"] != "download":
-            raise ShareError(400, "This link is an upload drop link, not a download")
-        if row["max_downloads"] is not None and row["download_count"] >= row["max_downloads"]:
-            raise ShareError(410, "Download limit reached (burn-after-reading)")
-        target = resolve_existing_path(storage_dir, row["target_path"])
-        if not target.exists() or not target.is_file():
-            raise ShareError(404, "Shared file no longer exists")
-        db.conn.execute("UPDATE shares SET download_count = download_count + 1 WHERE id = ?", (share_id,))
+        cur = db.conn.execute(
+            "UPDATE shares SET download_count = download_count + 1 "
+            "WHERE id = ? AND (max_downloads IS NULL OR download_count < max_downloads)",
+            (share_id,),
+        )
         db.conn.commit()
-        return target
+        if cur.rowcount != 1:
+            raise ShareError(410, "Download limit reached (burn-after-reading)")
+    return target
+
+
+def validate_drop_access(db: Database, storage_dir: Path, share_id: str, passcode: str | None) -> Path:
+    row = db.fetchone("SELECT * FROM shares WHERE id = ?", (share_id,))
+    _check_share_access(row, passcode)
+    if row["kind"] != "drop":
+        raise ShareError(400, "This link is a download link, not a drop link")
+    if row["max_downloads"] is not None and row["download_count"] >= row["max_downloads"]:
+        raise ShareError(410, "Upload limit reached")
+    target_dir = resolve_safe_path(storage_dir, row["target_path"])
+    if not target_dir.exists() or not target_dir.is_dir():
+        raise ShareError(404, "Drop folder no longer exists")
+    return target_dir
 
 
 def save_drop_upload(
@@ -148,14 +177,16 @@ def save_drop_upload(
     raw_bytes: bytes,
     compress_enabled: bool = True,
 ) -> dict:
-    row = db.fetchone("SELECT * FROM shares WHERE id = ?", (share_id,))
-    _check_share_access(row, passcode)
-    if row["kind"] != "drop":
-        raise ShareError(400, "This link is a download link, not a drop link")
-    target_dir = resolve_safe_path(storage_dir, row["target_path"])
-    if not target_dir.exists() or not target_dir.is_dir():
-        raise ShareError(404, "Drop folder no longer exists")
+    target_dir = validate_drop_access(db, storage_dir, share_id, passcode)
+    with db.lock:
+        cur = db.conn.execute(
+            "UPDATE shares SET download_count = download_count + 1 "
+            "WHERE id = ? AND (max_downloads IS NULL OR download_count < max_downloads)",
+            (share_id,),
+        )
+        db.conn.commit()
+        if cur.rowcount != 1:
+            raise ShareError(410, "Upload limit reached")
 
     dst = compress.write_maybe_compressed(target_dir, filename, raw_bytes, enabled=compress_enabled)
-    db.execute("UPDATE shares SET download_count = download_count + 1 WHERE id = ?", (share_id,))
     return {"saved_as": compress.logical_name(dst), "size": len(raw_bytes)}

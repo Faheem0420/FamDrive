@@ -1,9 +1,10 @@
-"""One-command launcher for FamDrive (with optional built-in Cloudflare Tunnel)."""
+"""One-command launcher for FamDrive (with safe remote Cloudflare Tunnel guard)."""
 import argparse
 import os
 from pathlib import Path
 import uvicorn
 
+from app import auth
 from app.config import detect_lan_ip
 from app.main import create_app
 from app.qr import make_qr_terminal
@@ -29,17 +30,21 @@ def main():
     print(f"  Wi-Fi   : {lan_url}")
 
     if args.remote:
-        print("  Starting Cloudflare Tunnel (downloads cloudflared on first run)...")
-        app.state.tunnel.start()
-        public_url = app.state.tunnel.wait_until_ready(timeout_s=45.0)
-        if public_url:
-            print(f"  Remote  : {public_url}")
-            print("  Scan from your phone anywhere (cellular / uni Wi-Fi):")
-            print(make_qr_terminal(public_url), end="")
+        if not auth.is_setup_complete(app.state.db):
+            print("  [!] Remote tunnel paused: set your drive password first at")
+            print(f"      {local_url} before exposing FamDrive publicly.")
         else:
-            snap = app.state.tunnel.snapshot()
-            print(f"  Remote  : failed ({snap.get('error') or 'timed out'}) — local Wi-Fi still running")
-            print(make_qr_terminal(lan_url), end="")
+            print("  Starting Cloudflare Tunnel (downloads cloudflared on first run)...")
+            app.state.tunnel.start()
+            public_url = app.state.tunnel.wait_until_ready(timeout_s=45.0)
+            if public_url:
+                print(f"  Remote  : {public_url}")
+                print("  Scan from your phone anywhere (cellular / uni Wi-Fi):")
+                print(make_qr_terminal(public_url), end="")
+            else:
+                snap = app.state.tunnel.snapshot()
+                print(f"  Remote  : failed ({snap.get('error') or 'timed out'}) — local Wi-Fi still running")
+                print(make_qr_terminal(lan_url), end="")
     else:
         print("  Tip: run `python run.py --remote` or click Start Remote Tunnel in UI")
         print("  Scan from your phone on the same Wi-Fi:")

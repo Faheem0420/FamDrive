@@ -21,8 +21,8 @@
         <h2>Create your drive password</h2>
         <p class="muted small">First-time setup. Stored locally with scrypt hashing — no cloud account needed.</p>
         <form id="setup-form" class="stack">
-          <input type="password" id="setup-pw" placeholder="Choose a password (min 6 chars)" minlength="6" required>
-          <input type="password" id="setup-pw2" placeholder="Confirm password" minlength="6" required>
+          <input type="password" id="setup-pw" placeholder="Choose a password (min 8 chars)" minlength="8" required>
+          <input type="password" id="setup-pw2" placeholder="Confirm password" minlength="8" required>
           <button type="submit" class="btn primary">Start FamDrive</button>
         </form>
       </div>
@@ -196,8 +196,8 @@
           <h2>Set Up Locked Vault</h2>
           <p class="muted small">Files inside your Vault are encrypted with <strong>AES-256-GCM</strong> on disk and unreadable even in Windows Explorer. You will receive a one-time Emergency Recovery Key.</p>
           <form id="vault-setup-form" class="stack">
-            <input type="password" id="vault-setup-pw" placeholder="Vault passphrase (min 6 chars)" minlength="6" required>
-            <input type="password" id="vault-setup-pw2" placeholder="Confirm vault passphrase" minlength="6" required>
+            <input type="password" id="vault-setup-pw" placeholder="Vault passphrase (min 8 chars)" minlength="8" required>
+            <input type="password" id="vault-setup-pw2" placeholder="Confirm vault passphrase" minlength="8" required>
             <button type="submit" class="btn primary">Create Encrypted Vault</button>
           </form>
         </div>
@@ -226,7 +226,7 @@
             <summary class="muted small link-like">Forgot passphrase? Recover with Emergency Key</summary>
             <form id="vault-recover-form" class="stack" style="margin-top: 0.75rem;">
               <input type="text" id="vault-recover-key" placeholder="XXXX-XXXX-..." required>
-              <input type="password" id="vault-recover-newpw" placeholder="New vault passphrase (min 6 chars)" minlength="6" required>
+              <input type="password" id="vault-recover-newpw" placeholder="New vault passphrase (min 8 chars)" minlength="8" required>
               <button type="submit" class="btn secondary">Reset Passphrase &amp; Unlock</button>
             </form>
           </details>

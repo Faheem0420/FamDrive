@@ -1,4 +1,5 @@
-"""Built-in Cloudflare Tunnel manager (zero-account Quick Tunnels + optional named tokens)."""
+"""Built-in Cloudflare Tunnel manager (hardened binary resolution, URL validation, env token)."""
+import hashlib
 import os
 from pathlib import Path
 import platform
@@ -7,11 +8,28 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 import threading
 import time
+from urllib.parse import urlparse
 import urllib.request
 
 TRYCLOUDFLARE_RE = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com", re.IGNORECASE)
+_DOWNLOAD_LOCK = threading.Lock()
+
+
+def validate_custom_url(raw_url: str | None) -> str | None:
+    if raw_url is None:
+        return None
+    cleaned = raw_url.strip().rstrip("/")
+    if not cleaned:
+        return None
+    if any(ch.isspace() or ord(ch) < 0x20 for ch in cleaned):
+        raise ValueError("Invalid custom tunnel URL")
+    parsed = urlparse(cleaned)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError("Custom URL must start with http:// or https://")
+    return f"{parsed.scheme}://{parsed.netloc}{parsed.path}".rstrip("/")
 
 
 def cloudflared_download_url() -> tuple[str, bool]:
@@ -37,52 +55,90 @@ def _local_binary_path(bin_dir: Path) -> Path:
     return bin_dir / name
 
 
+def _safe_system_path() -> str:
+    """Return PATH filtered to absolute directories (prevents Windows CWD hijacking)."""
+    parts = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p and Path(p).is_absolute()]
+    return os.pathsep.join(parts)
+
+
 def find_cloudflared(bin_dir: Path) -> Path | None:
-    """Locate cloudflared on PATH or inside FamDrive's local bin directory."""
-    on_path = shutil.which("cloudflared")
-    if on_path:
-        return Path(on_path)
+    """Locate cloudflared in safe system PATH or FamDrive's local bin directory."""
+    safe_path = _safe_system_path()
+    if safe_path:
+        on_path = shutil.which("cloudflared", path=safe_path)
+        if on_path:
+            return Path(on_path)
     local = _local_binary_path(bin_dir)
     return local if local.exists() and local.is_file() else None
 
 
+def _verify_optional_sha256(path: Path) -> None:
+    expected = (os.environ.get("FAMDRIVE_CLOUDFLARED_SHA256") or "").strip().lower()
+    if not expected:
+        return
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            chunk = f.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    if h.hexdigest() != expected:
+        raise RuntimeError("cloudflared SHA-256 verification failed")
+
+
 def ensure_cloudflared(bin_dir: Path) -> Path:
-    """Return a ready cloudflared binary, downloading the official release if needed."""
-    existing = find_cloudflared(bin_dir)
-    if existing is not None:
-        return existing
+    """Return a ready cloudflared binary, downloading the official release atomically if needed."""
+    with _DOWNLOAD_LOCK:
+        existing = find_cloudflared(bin_dir)
+        if existing is not None:
+            return existing
 
-    bin_dir.mkdir(parents=True, exist_ok=True)
-    url, is_tgz = cloudflared_download_url()
-    target = _local_binary_path(bin_dir)
-    tmp_dl = bin_dir / ("cloudflared.download.tgz" if is_tgz else "cloudflared.download.tmp")
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        url, is_tgz = cloudflared_download_url()
+        target = _local_binary_path(bin_dir)
+        fd, tmp_name = tempfile.mkstemp(dir=bin_dir, prefix="cf_dl_")
+        os.close(fd)
+        tmp_dl = Path(tmp_name)
 
-    try:
-        req = urllib.request.Request(url, headers={"User-Agent": "FamDrive/1.0"})
-        with urllib.request.urlopen(req, timeout=120) as resp, tmp_dl.open("wb") as out_f:
-            shutil.copyfileobj(resp, out_f)
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "FamDrive/1.0"})
+            with urllib.request.urlopen(req, timeout=120) as resp, tmp_dl.open("wb") as out_f:
+                shutil.copyfileobj(resp, out_f)
 
-        if is_tgz:
-            with tarfile.open(tmp_dl, "r:gz") as tf:
-                member = next((m for m in tf.getmembers() if Path(m.name).name == "cloudflared"), None)
-                if member is None:
-                    raise RuntimeError("cloudflared binary not found inside downloaded archive")
-                extracted = tf.extractfile(member)
-                if extracted is None:
-                    raise RuntimeError("Failed to extract cloudflared binary")
-                tmp_bin = bin_dir / "cloudflared.extract.tmp"
-                with tmp_bin.open("wb") as out_f:
-                    shutil.copyfileobj(extracted, out_f)
-                tmp_bin.replace(target)
-        else:
-            tmp_dl.replace(target)
+            if is_tgz:
+                with tarfile.open(tmp_dl, "r:gz") as tf:
+                    member = next(
+                        (m for m in tf.getmembers() if m.isreg() and Path(m.name).name == "cloudflared"),
+                        None,
+                    )
+                    if member is None:
+                        raise RuntimeError("cloudflared binary not found inside downloaded archive")
+                    extracted = tf.extractfile(member)
+                    if extracted is None:
+                        raise RuntimeError("Failed to extract cloudflared binary")
+                    fd2, ex_name = tempfile.mkstemp(dir=bin_dir, prefix="cf_ex_")
+                    os.close(fd2)
+                    tmp_bin = Path(ex_name)
+                    try:
+                        with tmp_bin.open("wb") as out_f:
+                            shutil.copyfileobj(extracted, out_f)
+                        _verify_optional_sha256(tmp_bin)
+                        tmp_bin.replace(target)
+                    except Exception:
+                        if tmp_bin.exists():
+                            tmp_bin.unlink()
+                        raise
+            else:
+                _verify_optional_sha256(tmp_dl)
+                tmp_dl.replace(target)
 
-        if sys.platform != "win32":
-            target.chmod(0o755)
-        return target
-    finally:
-        if tmp_dl.exists():
-            tmp_dl.unlink()
+            if sys.platform != "win32":
+                target.chmod(0o755)
+            return target
+        finally:
+            if tmp_dl.exists():
+                tmp_dl.unlink()
 
 
 class TunnelManager:
@@ -113,7 +169,7 @@ class TunnelManager:
 
     def start(self, token: str | None = None, custom_url: str | None = None) -> dict:
         eff_token = (token or os.environ.get("FAMDRIVE_TUNNEL_TOKEN") or "").strip() or None
-        eff_url = (custom_url or os.environ.get("FAMDRIVE_PUBLIC_URL") or "").strip().rstrip("/") or None
+        eff_url = validate_custom_url(custom_url or os.environ.get("FAMDRIVE_PUBLIC_URL"))
 
         with self.lock:
             if self.status in ("downloading", "starting", "running"):
@@ -157,8 +213,10 @@ class TunnelManager:
                     return
                 self.status = "starting"
 
+            env = dict(os.environ)
             if token:
-                cmd = [*cmd_prefix, "tunnel", "--no-autoupdate", "run", "--token", token]
+                cmd = [*cmd_prefix, "tunnel", "--no-autoupdate", "run"]
+                env["TUNNEL_TOKEN"] = token
             else:
                 cmd = [*cmd_prefix, "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{self.local_port}"]
 
@@ -167,6 +225,7 @@ class TunnelManager:
                 "stderr": subprocess.STDOUT,
                 "text": True,
                 "bufsize": 1,
+                "env": env,
             }
             if sys.platform == "win32":
                 kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)

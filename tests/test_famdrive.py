@@ -21,6 +21,7 @@ class FamDriveTests(unittest.TestCase):
         self.app = create_app(self.base)
         self.client_ctx = TestClient(self.app)
         self.client = self.client_ctx.__enter__()
+        self.client.headers.update({"X-FamDrive-CSRF": "1"})
 
     def tearDown(self):
         self.client_ctx.__exit__(None, None, None)
@@ -51,14 +52,18 @@ class FamDriveTests(unittest.TestCase):
         self.assertEqual(self.client.post("/api/auth/login", json={"password": "wrong"}).status_code, 401)
         self.assertEqual(self.client.post("/api/auth/login", json={"password": "alpha123"}).status_code, 200)
 
-        # Second client pairs via QR link once, fails on reuse
+        # Second client pairs via QR link: GET shows confirmation without consuming; POST pairs once
         phone = TestClient(self.app)
-        r1 = phone.get(f"/pair/{token}", follow_redirects=False)
-        self.assertEqual(r1.status_code, 302)
+        r_get = phone.get(f"/pair/{token}", follow_redirects=False)
+        self.assertEqual(r_get.status_code, 200)
+        self.assertEqual(phone.get("/api/files").status_code, 401)
+
+        r1 = phone.post(f"/pair/{token}", follow_redirects=False)
+        self.assertEqual(r1.status_code, 303)
         self.assertEqual(phone.get("/api/files").status_code, 200)
 
         attacker = TestClient(self.app)
-        r2 = attacker.get(f"/pair/{token}", follow_redirects=False)
+        r2 = attacker.post(f"/pair/{token}", follow_redirects=False)
         self.assertEqual(r2.status_code, 401)
 
     def test_files_resumable_upload_and_gallery_thumbs(self):
@@ -218,7 +223,7 @@ class FamDriveTests(unittest.TestCase):
         fmv_files = list((self.base / "vault_storage").glob("*.fmv"))
         self.assertEqual(len(fmv_files), 1)
         raw_disk = fmv_files[0].read_bytes()
-        self.assertTrue(raw_disk.startswith(b"FMV1"))
+        self.assertTrue(raw_disk.startswith(b"FMV2"))
         self.assertNotIn(b"TOP_SECRET_PASSPORT_DATA", raw_disk)
         self.assertNotIn(b"passport_scan.txt", raw_disk)
 
@@ -402,13 +407,98 @@ class FamDriveTests(unittest.TestCase):
         self.assertTrue((self.base / "storage" / "Docs" / "notes.txt.fmc").exists())
         self.assertGreater(self.client.get("/api/storage").json()["saved_bytes"], 0)
 
-        # 5. Tampering with .fmc payload triggers SHA-256 integrity error instead of silent corruption
+        # 5. HTTP Range request (206 Partial Content) on seekable FMC2 file
+        rng = self.client.get(
+            "/api/file",
+            params={"path": "Moved/final.csv"},
+            headers={"Range": "bytes=100-599"},
+        )
+        self.assertEqual(rng.status_code, 206)
+        self.assertEqual(rng.headers.get("content-range"), f"bytes 100-599/{len(csv_bytes)}")
+        self.assertEqual(rng.content, csv_bytes[100:600])
+
+        # 6. Tampering with .fmc payload triggers SHA-256 / frame integrity error instead of silent corruption
         fmc_path = self.base / "storage" / "Moved" / "final.csv.fmc"
         tampered = bytearray(fmc_path.read_bytes())
         tampered[-1] ^= 0xFF
         fmc_path.write_bytes(bytes(tampered))
         bad = self.client.get("/api/download", params={"path": "Moved/final.csv"})
         self.assertEqual(bad.status_code, 500)
+
+    def test_security_hardening_suite(self):
+        # 1. Unauthenticated /api/auth/status hides sensitive LAN/tunnel/vault details
+        anon_st = self.client.get("/api/auth/status").json()
+        self.assertFalse(anon_st["authenticated"])
+        self.assertNotIn("lan_ip", anon_st)
+        self.assertNotIn("public_url", anon_st)
+        self.assertNotIn("vault_initialized", anon_st)
+
+        # Remote forwarded header cannot run initial setup
+        self.assertEqual(
+            self.client.post(
+                "/api/auth/setup",
+                json={"password": "my-secret-password"},
+                headers={"CF-Connecting-IP": "1.2.3.4"},
+            ).status_code,
+            403,
+        )
+
+        self._setup_and_login()
+
+        # 2. Missing X-FamDrive-CSRF header blocked with 403 on state-changing routes
+        no_csrf = TestClient(self.app)
+        no_csrf.post("/api/auth/login", json={"password": "my-secret-password"})
+        self.assertEqual(no_csrf.post("/api/folders", json={"parent": "", "name": "Evil"}).status_code, 403)
+        self.assertEqual(no_csrf.post("/api/tunnel/start").status_code, 403)
+
+        # 3. Stored XSS defense on inline /api/file for HTML and SVG
+        self.client.post(
+            "/api/upload/simple",
+            data={"folder": ""},
+            files={"file": ("evil.html", b"<script>alert(1)</script>", "text/html")},
+        )
+        r_html = self.client.get("/api/file", params={"path": "evil.html"})
+        self.assertEqual(r_html.status_code, 200)
+        self.assertIn("text/plain", r_html.headers["content-type"])
+        self.assertEqual(r_html.headers.get("x-content-type-options"), "nosniff")
+        self.assertIn("sandbox", r_html.headers.get("content-security-policy", ""))
+        self.assertIn("attachment", r_html.headers.get("content-disposition", ""))
+
+        # 4. .fmc.fmc smuggling blocked & decompression bomb rejected
+        self.client.post("/api/folders", json={"parent": "", "name": "Drop"})
+        drop = self.client.post("/api/shares", json={"kind": "drop", "target_path": "Drop"}).json()
+        guest = TestClient(self.app)
+        smuggle = guest.post(
+            f"/api/public/share/{drop['id']}/upload",
+            files={"file": ("bomb.png.fmc.fmc", b"FMC1fakebomb", "application/octet-stream")},
+        )
+        self.assertEqual(smuggle.status_code, 200)
+        self.assertEqual(smuggle.json()["saved_as"], "bomb.png")
+        self.assertFalse((self.base / "storage" / "Drop" / "bomb.png.fmc").exists())
+
+        # 5. Vault FMV2 header total_size tampering caught (no silent truncation)
+        self.client.post("/api/vault/setup", json={"passphrase": "vault-pass-1"})
+        v_up = self.client.post(
+            "/api/vault/upload",
+            files={"file": ("secret.txt", b"confidential-payload-" * 50, "text/plain")},
+        ).json()
+        fmv_path = self.base / "vault_storage" / f"{v_up['id']}.fmv"
+        raw_fmv = bytearray(fmv_path.read_bytes())
+        raw_fmv[36:44] = b"\x00" * 8  # tamper header total_size to 0
+        fmv_path.write_bytes(bytes(raw_fmv))
+        self.assertEqual(self.client.get(f"/api/vault/download/{v_up['id']}").status_code, 500)
+
+        # 6. custom_url javascript: scheme rejected
+        self.assertEqual(
+            self.client.post("/api/tunnel/start", json={"custom_url": "javascript:alert(1)"}).status_code,
+            400,
+        )
+
+        # 7. Login brute-force rate limiting returns 429
+        brute = TestClient(self.app)
+        for _ in range(8):
+            self.assertEqual(brute.post("/api/auth/login", json={"password": "wrong-pass"}).status_code, 401)
+        self.assertEqual(brute.post("/api/auth/login", json={"password": "wrong-pass"}).status_code, 429)
 
 
 if __name__ == "__main__":

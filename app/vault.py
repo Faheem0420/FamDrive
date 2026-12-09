@@ -1,4 +1,4 @@
-"""AES-256-GCM Locked Vault with envelope encryption and printable Emergency Recovery Key."""
+"""AES-256-GCM Locked Vault (FMV2 STREAM AEAD + HKDF per-file keys, backward-compatible FMV1)."""
 import base64
 import hashlib
 import json
@@ -8,19 +8,40 @@ import struct
 import threading
 import time
 from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from .db import Database
 from .files import sanitize_name
 
-VAULT_MAGIC = b"FMV1"
+VAULT_MAGIC_V1 = b"FMV1"
+VAULT_MAGIC_V2 = b"FMV2"
 VAULT_CHUNK_SIZE = 1024 * 1024
-SCRYPT_N = 2**14
+SCRYPT_N = 2**15
 SCRYPT_R = 8
 SCRYPT_P = 1
+SCRYPT_MAXMEM = 64 * 1024 * 1024
 
 
 def _derive_kek(secret: str, salt: bytes) -> bytes:
-    return hashlib.scrypt(secret.encode("utf-8"), salt=salt, n=SCRYPT_N, r=SCRYPT_R, p=SCRYPT_P, dklen=32)
+    return hashlib.scrypt(
+        secret.encode("utf-8"),
+        salt=salt,
+        n=SCRYPT_N,
+        r=SCRYPT_R,
+        p=SCRYPT_P,
+        maxmem=SCRYPT_MAXMEM,
+        dklen=32,
+    )
+
+
+def _derive_file_dek(vmk: bytes, file_salt: bytes) -> bytes:
+    return HKDF(
+        algorithm=hashes.SHA256(),
+        length=32,
+        salt=file_salt,
+        info=b"famdrive-vault-v2",
+    ).derive(vmk)
 
 
 def _format_recovery_key(raw: bytes) -> str:
@@ -32,10 +53,13 @@ def _normalize_recovery_key(key: str) -> str:
     return key.strip().upper().replace(" ", "").replace("-", "")
 
 
-def _chunk_nonce(base_nonce: bytes, index: int) -> bytes:
-    """Derive a unique 12-byte nonce per chunk by XORing the counter into the tail."""
+def _v1_chunk_nonce(base_nonce: bytes, index: int) -> bytes:
     ctr = index.to_bytes(12, "big")
     return bytes(a ^ b for a, b in zip(base_nonce, ctr))
+
+
+def _v2_chunk_nonce(index: int, is_final: int) -> bytes:
+    return struct.pack(">QBBH", index, is_final, 0, 0)
 
 
 class VaultError(Exception):
@@ -48,7 +72,7 @@ class VaultError(Exception):
 
 
 class VaultManager:
-    """Manages vault key wrapping, session auto-lock, and chunked AES-GCM file storage."""
+    """Manages vault key wrapping, session auto-lock, and STREAM AEAD file storage."""
 
     def __init__(self, db: Database, vault_dir: Path, idle_seconds: int = 900):
         self.db = db
@@ -68,13 +92,13 @@ class VaultManager:
             return None
         now = time.monotonic()
         with self.lock_mutex:
+            expired = [k for k, (_, ts) in self._unlocked.items() if now - ts > self.idle_seconds]
+            for k in expired:
+                self._unlocked.pop(k, None)
             entry = self._unlocked.get(session_token)
             if entry is None:
                 return None
-            vmk, last_used = entry
-            if now - last_used > self.idle_seconds:
-                self._unlocked.pop(session_token, None)
-                return None
+            vmk, _ = entry
             self._unlocked[session_token] = (vmk, now)
             return vmk
 
@@ -87,10 +111,8 @@ class VaultManager:
         return vmk
 
     def setup_vault(self, passphrase: str, session_token: str) -> str:
-        if self.is_initialized():
-            raise VaultError(409, "Vault is already set up")
-        if len(passphrase) < 6:
-            raise VaultError(400, "Vault passphrase must be at least 6 characters")
+        if len(passphrase) < 8 or len(passphrase) > 1024:
+            raise VaultError(400, "Vault passphrase must be between 8 and 1024 characters")
 
         vmk = secrets.token_bytes(32)
         raw_recovery = secrets.token_bytes(20)
@@ -105,20 +127,29 @@ class VaultManager:
         rk_nonce = secrets.token_bytes(12)
         rk_wrap = AESGCM(_derive_kek(norm_rk, rk_salt)).encrypt(rk_nonce, vmk, b"famdrive-vault-rk")
 
-        self.db.set_setting(
-            "vault_pw_wrap",
-            json.dumps({"salt": pw_salt.hex(), "nonce": pw_nonce.hex(), "ct": pw_wrap.hex()}),
-        )
-        self.db.set_setting(
-            "vault_rk_wrap",
-            json.dumps({"salt": rk_salt.hex(), "nonce": rk_nonce.hex(), "ct": rk_wrap.hex()}),
-        )
+        pw_json = json.dumps({"salt": pw_salt.hex(), "nonce": pw_nonce.hex(), "ct": pw_wrap.hex()})
+        rk_json = json.dumps({"salt": rk_salt.hex(), "nonce": rk_nonce.hex(), "ct": rk_wrap.hex()})
 
         with self.lock_mutex:
+            with self.db.lock:
+                cur = self.db.conn.execute(
+                    "INSERT OR IGNORE INTO settings(key, value) VALUES('vault_pw_wrap', ?)",
+                    (pw_json,),
+                )
+                if cur.rowcount != 1:
+                    self.db.conn.commit()
+                    raise VaultError(409, "Vault is already set up")
+                self.db.conn.execute(
+                    "INSERT OR REPLACE INTO settings(key, value) VALUES('vault_rk_wrap', ?)",
+                    (rk_json,),
+                )
+                self.db.conn.commit()
             self._unlocked[session_token] = (vmk, time.monotonic())
         return recovery_key
 
     def _unwrap_vmk(self, setting_key: str, secret: str, aad: bytes) -> bytes | None:
+        if len(secret) > 1024:
+            return None
         raw = self.db.get_setting(setting_key)
         if not raw:
             return None
@@ -143,8 +174,8 @@ class VaultManager:
         return True
 
     def reset_passphrase_with_recovery(self, recovery_key: str, new_passphrase: str, session_token: str) -> bool:
-        if len(new_passphrase) < 6:
-            raise VaultError(400, "New vault passphrase must be at least 6 characters")
+        if len(new_passphrase) < 8 or len(new_passphrase) > 1024:
+            raise VaultError(400, "New vault passphrase must be between 8 and 1024 characters")
         vmk = self._unwrap_vmk("vault_rk_wrap", _normalize_recovery_key(recovery_key), b"famdrive-vault-rk")
         if vmk is None:
             return False
@@ -156,6 +187,7 @@ class VaultManager:
             json.dumps({"salt": pw_salt.hex(), "nonce": pw_nonce.hex(), "ct": pw_wrap.hex()}),
         )
         with self.lock_mutex:
+            self._unlocked.clear()
             self._unlocked[session_token] = (vmk, time.monotonic())
         return True
 
@@ -172,29 +204,37 @@ class VaultManager:
         vmk = self._require_vmk(session_token)
         clean_name = sanitize_name(filename)
         item_id = secrets.token_hex(16)
-        aes = AESGCM(vmk)
+        total_size = len(raw_bytes)
+        meta_aes = AESGCM(vmk)
 
         meta_nonce = secrets.token_bytes(12)
-        meta_plain = json.dumps({"name": clean_name, "mime": mime or "application/octet-stream"}).encode("utf-8")
-        meta_ct = aes.encrypt(meta_nonce, meta_plain, item_id.encode("ascii"))
+        meta_plain = json.dumps(
+            {"name": clean_name, "mime": mime or "application/octet-stream", "size": total_size}
+        ).encode("utf-8")
+        meta_ct = meta_aes.encrypt(meta_nonce, meta_plain, item_id.encode("ascii"))
 
-        base_nonce = secrets.token_bytes(12)
+        file_salt = secrets.token_bytes(32)
+        file_aes = AESGCM(_derive_file_dek(vmk, file_salt))
+        chunks = [raw_bytes[i:i + VAULT_CHUNK_SIZE] for i in range(0, total_size, VAULT_CHUNK_SIZE)] or [b""]
+
         fmv_path = self.vault_dir / f"{item_id}.fmv"
         tmp_path = self.vault_dir / f"{item_id}.fmv.tmp"
-        total_size = len(raw_bytes)
-        with tmp_path.open("wb") as out_f:
-            out_f.write(VAULT_MAGIC)
-            out_f.write(base_nonce)
-            out_f.write(struct.pack(">Q", total_size))
-            idx = 0
-            for offset in range(0, total_size, VAULT_CHUNK_SIZE):
-                chunk = raw_bytes[offset:offset + VAULT_CHUNK_SIZE]
-                aad = f"{item_id}:{idx}".encode("ascii")
-                ct = aes.encrypt(_chunk_nonce(base_nonce, idx), chunk, aad)
-                out_f.write(struct.pack(">I", len(ct)))
-                out_f.write(ct)
-                idx += 1
-        tmp_path.replace(fmv_path)
+        try:
+            with tmp_path.open("wb") as out_f:
+                out_f.write(VAULT_MAGIC_V2)
+                out_f.write(file_salt)
+                out_f.write(struct.pack(">Q", total_size))
+                for idx, chunk in enumerate(chunks):
+                    is_final = 1 if idx == len(chunks) - 1 else 0
+                    aad = struct.pack(">16s32sQIB", bytes.fromhex(item_id), file_salt, total_size, idx, is_final)
+                    ct = file_aes.encrypt(_v2_chunk_nonce(idx, is_final), chunk, aad)
+                    out_f.write(struct.pack(">I", len(ct)))
+                    out_f.write(ct)
+            tmp_path.replace(fmv_path)
+        except Exception:
+            if tmp_path.exists():
+                tmp_path.unlink()
+            raise
 
         now = time.time()
         self.db.execute(
@@ -212,10 +252,17 @@ class VaultManager:
     def list_items(self, session_token: str | None) -> list[dict]:
         vmk = self._require_vmk(session_token)
         aes = AESGCM(vmk)
-        rows = self.db.fetchall("SELECT id, meta_nonce, meta_ct, size_bytes, created_at FROM vault_items ORDER BY created_at DESC")
+        rows = self.db.fetchall(
+            "SELECT id, meta_nonce, meta_ct, size_bytes, created_at FROM vault_items ORDER BY created_at DESC"
+        )
         items = []
         for row in rows:
-            meta = json.loads(aes.decrypt(row["meta_nonce"], row["meta_ct"], row["id"].encode("ascii")).decode("utf-8"))
+            try:
+                meta = json.loads(
+                    aes.decrypt(row["meta_nonce"], row["meta_ct"], row["id"].encode("ascii")).decode("utf-8")
+                )
+            except (InvalidTag, json.JSONDecodeError, UnicodeDecodeError) as exc:
+                raise VaultError(500, "Vault metadata integrity check failed") from exc
             items.append(
                 {
                     "id": row["id"],
@@ -236,26 +283,85 @@ class VaultManager:
         if not fmv_path.exists():
             raise VaultError(404, "Encrypted vault blob missing on disk")
 
-        aes = AESGCM(vmk)
-        meta = json.loads(aes.decrypt(row["meta_nonce"], row["meta_ct"], item_id.encode("ascii")).decode("utf-8"))
+        meta_aes = AESGCM(vmk)
+        try:
+            meta = json.loads(
+                meta_aes.decrypt(row["meta_nonce"], row["meta_ct"], item_id.encode("ascii")).decode("utf-8")
+            )
+        except (InvalidTag, json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise VaultError(500, "Vault metadata integrity check failed") from exc
+
+        expected_size = row["size_bytes"]
+        if "size" in meta and meta["size"] != expected_size:
+            raise VaultError(500, "Vault metadata size mismatch")
 
         out = bytearray()
-        with fmv_path.open("rb") as in_f:
-            magic = in_f.read(4)
-            if magic != VAULT_MAGIC:
-                raise VaultError(500, "Corrupt vault file header")
-            base_nonce = in_f.read(12)
-            total_size = struct.unpack(">Q", in_f.read(8))[0]
-            idx = 0
-            while len(out) < total_size:
-                len_bytes = in_f.read(4)
-                if len(len_bytes) < 4:
-                    raise VaultError(500, "Truncated encrypted vault file")
-                ct_len = struct.unpack(">I", len_bytes)[0]
-                ct = in_f.read(ct_len)
-                aad = f"{item_id}:{idx}".encode("ascii")
-                out.extend(aes.decrypt(_chunk_nonce(base_nonce, idx), ct, aad))
-                idx += 1
+        max_ct_len = VAULT_CHUNK_SIZE + 16
+        try:
+            with fmv_path.open("rb") as in_f:
+                magic = in_f.read(4)
+                if magic == VAULT_MAGIC_V2:
+                    file_salt = in_f.read(32)
+                    size_raw = in_f.read(8)
+                    if len(file_salt) != 32 or len(size_raw) != 8:
+                        raise VaultError(500, "Corrupt vault file header")
+                    total_size = struct.unpack(">Q", size_raw)[0]
+                    if total_size != expected_size:
+                        raise VaultError(500, "Vault size tampering detected")
+                    file_aes = AESGCM(_derive_file_dek(vmk, file_salt))
+                    idx = 0
+                    while True:
+                        len_bytes = in_f.read(4)
+                        if len(len_bytes) == 0:
+                            raise VaultError(500, "Truncated encrypted vault file")
+                        if len(len_bytes) < 4:
+                            raise VaultError(500, "Truncated vault chunk header")
+                        ct_len = struct.unpack(">I", len_bytes)[0]
+                        if ct_len > max_ct_len:
+                            raise VaultError(500, "Vault chunk exceeds maximum size")
+                        ct = in_f.read(ct_len)
+                        if len(ct) != ct_len:
+                            raise VaultError(500, "Truncated vault chunk payload")
+                        is_final = 1 if (len(out) + VAULT_CHUNK_SIZE >= total_size) else 0
+                        aad = struct.pack(">16s32sQIB", bytes.fromhex(item_id), file_salt, total_size, idx, is_final)
+                        plain_chunk = file_aes.decrypt(_v2_chunk_nonce(idx, is_final), ct, aad)
+                        out.extend(plain_chunk)
+                        idx += 1
+                        if is_final:
+                            if in_f.read(1) != b"":
+                                raise VaultError(500, "Unexpected trailing vault data")
+                            break
+                elif magic == VAULT_MAGIC_V1:
+                    base_nonce = in_f.read(12)
+                    size_raw = in_f.read(8)
+                    if len(base_nonce) != 12 or len(size_raw) != 8:
+                        raise VaultError(500, "Corrupt vault file header")
+                    total_size = struct.unpack(">Q", size_raw)[0]
+                    if total_size != expected_size:
+                        raise VaultError(500, "Vault size tampering detected")
+                    idx = 0
+                    while len(out) < total_size:
+                        len_bytes = in_f.read(4)
+                        if len(len_bytes) < 4:
+                            raise VaultError(500, "Truncated encrypted vault file")
+                        ct_len = struct.unpack(">I", len_bytes)[0]
+                        if ct_len > max_ct_len:
+                            raise VaultError(500, "Vault chunk exceeds maximum size")
+                        ct = in_f.read(ct_len)
+                        if len(ct) != ct_len:
+                            raise VaultError(500, "Truncated vault chunk payload")
+                        aad = f"{item_id}:{idx}".encode("ascii")
+                        out.extend(meta_aes.decrypt(_v1_chunk_nonce(base_nonce, idx), ct, aad))
+                        idx += 1
+                else:
+                    raise VaultError(500, "Corrupt vault file header")
+        except VaultError:
+            raise
+        except (InvalidTag, struct.error, ValueError) as exc:
+            raise VaultError(500, "Vault integrity check failed") from exc
+
+        if len(out) != expected_size:
+            raise VaultError(500, "Vault decrypted size mismatch")
         return meta["name"], meta["mime"], bytes(out)
 
     def delete_item(self, session_token: str | None, item_id: str) -> bool:
