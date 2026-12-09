@@ -3,23 +3,22 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>FamDrive Share</title>
+  <title>FamCloud — Shared Link</title>
+  <link rel="icon" type="image/png" href="/static/assets/favicon.png">
   <link rel="stylesheet" href="/static/style.css">
 </head>
-<body class="share-page">
-  <div class="auth-card">
-    <div class="brand-row">
-      <span class="brand-badge">FD</span>
-      <div>
-        <h1>FamDrive</h1>
-        <p class="muted small">Direct Personal Cloud Share</p>
-      </div>
+<body class="share-page luminous-sky">
+  <canvas id="sky-webgl-canvas" class="sky-canvas" aria-hidden="true"></canvas>
+
+  <div class="share-card stack">
+    <div class="row-between">
+      <img src="/static/assets/logo-full.webp" class="pair-logo" alt="FamCloud">
     </div>
 
-    <div id="share-loading" class="muted">Loading link...</div>
-    <div id="share-error-box" class="hidden">
+    <div id="share-loading" class="muted small">Loading shared link...</div>
+    <div id="share-error-box" class="hidden stack">
       <h2 id="share-err-title">Link Unavailable</h2>
-      <p id="share-err-msg" class="muted"></p>
+      <p id="share-err-msg" class="muted small"></p>
     </div>
 
     <div id="share-active-box" class="hidden stack">
@@ -33,21 +32,34 @@
 
       <!-- Download Mode -->
       <div id="public-download-area" class="hidden stack">
-        <button id="btn-public-download" class="btn primary">Download File</button>
+        <button id="btn-public-download" class="btn primary full" type="button">
+          <svg xmlns="http://www.w3.org/2000/svg" class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 4.5v11m0 0-4-4m4 4 4-4"/>
+            <path d="M4.5 15.5v2.2A2.3 2.3 0 0 0 6.8 20h10.4a2.3 2.3 0 0 0 2.3-2.3v-2.2"/>
+          </svg>
+          <span>Download File</span>
+        </button>
       </div>
 
       <!-- Drop Upload Mode -->
       <div id="public-drop-area" class="hidden stack">
-        <p class="muted small">Drop files straight into this FamDrive folder. You cannot view existing files in this folder.</p>
-        <input type="file" id="public-file-input" multiple>
-        <button id="btn-public-upload" class="btn primary">Upload to FamDrive</button>
-        <div id="public-upload-log" class="small muted"></div>
+        <p class="muted small">Drop files straight into this FamCloud folder. Existing drive contents remain completely private.</p>
+        <div class="public-drop-box">
+          <svg xmlns="http://www.w3.org/2000/svg" class="icon icon-lg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 15.5V4.5m0 0-4 4m4-4 4 4"/>
+            <path d="M4.5 15.5v2.2A2.3 2.3 0 0 0 6.8 20h10.4a2.3 2.3 0 0 0 2.3-2.3v-2.2"/>
+          </svg>
+          <input type="file" id="public-file-input" multiple>
+          <button id="btn-public-upload" class="btn primary full" type="button">Upload to FamCloud</button>
+        </div>
+        <div id="public-upload-log" class="mono tiny muted"></div>
       </div>
 
       <p id="public-status" class="error-text hidden"></p>
     </div>
   </div>
 
+  <script src="/static/fx3d.js"></script>
   <script src="/static/share.js"></script>
 </body>
 </html>

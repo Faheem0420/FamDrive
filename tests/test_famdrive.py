@@ -924,6 +924,24 @@ class FamDriveTests(unittest.TestCase):
         pair_page = TestClient(self.app).get(f"/pair/{pair_tok}")
         self.assertIn("no-store", pair_page.headers.get("cache-control", ""))
 
+        # 8. FamCloud UI assets, self-hosted fonts, storage categories & folder child_count
+        for asset_url in (
+            "/favicon.ico",
+            "/static/assets/logo-full.webp",
+            "/static/assets/logo-mark.webp",
+            "/static/fonts/PlusJakartaSans-Var.woff2",
+            "/static/fx3d.js",
+        ):
+            self.assertEqual(self.client.get(asset_url).status_code, 200, asset_url)
+
+        storage_snap = self.client.get("/api/storage").json()
+        self.assertIn("categories", storage_snap)
+        self.assertEqual(set(storage_snap["categories"].keys()), {"video", "image", "docs", "other"})
+        root_items = self.client.get("/api/files").json()["items"]
+        sync_folder = next(i for i in root_items if i["name"] == "SyncDir")
+        self.assertTrue(sync_folder["is_dir"])
+        self.assertEqual(sync_folder["child_count"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

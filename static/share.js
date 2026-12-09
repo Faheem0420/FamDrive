@@ -1,4 +1,4 @@
-/* FamDrive Public Share & Drop Link client logic (strict-CSP compliant). */
+/* FamCloud Public Share & Drop Link client logic (strict-CSP compliant). */
 const shareId = window.location.pathname.replace(/\/+$/, "").split("/").pop();
 const loadingEl = document.getElementById("share-loading");
 const errBox = document.getElementById("share-error-box");
@@ -110,7 +110,7 @@ document.getElementById("btn-public-upload").addEventListener("click", async () 
     const out = await res.json();
     log.textContent += `Uploaded ${out.saved_as}  `;
   }
-  showStatus("All files sent to FamDrive!", false);
+  showStatus("All files sent to FamCloud!", false);
 });
 
 loadMeta();

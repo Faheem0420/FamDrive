@@ -153,10 +153,18 @@ def _item_info(storage_root: Path, entry: Path) -> dict:
         raise ValueError("Path escapes storage root")
     rel = entry_res.relative_to(root_res).as_posix()
     if entry.is_dir():
+        child_count = 0
+        try:
+            for ch in entry.iterdir():
+                if not is_link_or_junction(ch) and not ch.name.endswith(".famtmp"):
+                    child_count += 1
+        except OSError:
+            child_count = 0
         return {
             "name": entry.name,
             "path": rel,
             "is_dir": True,
+            "child_count": child_count,
             "size": 0,
             "disk_size": 0,
             "compressed": False,
@@ -342,11 +350,15 @@ def disk_usage(storage_dir: Path) -> dict:
     with _STORAGE_CACHE_LOCK:
         cached = _DISK_USAGE_CACHE.get(cache_key)
         if cached is not None and (now - cached[1]) < _CACHE_TTL_S:
-            return dict(cached[0])
+            out = dict(cached[0])
+            out["categories"] = dict(cached[0].get("categories", {}))
+            return out
 
     used_bytes = 0
     logical_bytes = 0
     compressed_files = 0
+    doc_exts = {".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".odt", ".rtf", ".csv", ".md", ".json"}
+    categories = {"video": 0, "image": 0, "docs": 0, "other": 0}
     for p in root.rglob("*"):
         if is_link_or_junction(p) or not p.is_file() or p.name.endswith(".famtmp"):
             continue
@@ -356,6 +368,7 @@ def disk_usage(storage_dir: Path) -> dict:
             continue
         used_bytes += sz
         if compress.is_fmc_path(p):
+            logical_name = compress.logical_name(p)
             try:
                 hdr = compress.read_fmc_header(p)
                 logical_bytes += hdr["original_size"]
@@ -363,18 +376,32 @@ def disk_usage(storage_dir: Path) -> dict:
             except ValueError:
                 logical_bytes += sz
         else:
+            logical_name = p.name
             logical_bytes += sz
+        logical_path = Path(logical_name)
+        _, kind = classify_file(logical_path)
+        if kind == "video":
+            categories["video"] += sz
+        elif kind == "image":
+            categories["image"] += sz
+        elif kind in ("pdf", "text") or logical_path.suffix.lower() in doc_exts:
+            categories["docs"] += sz
+        else:
+            categories["other"] += sz
     du = shutil.disk_usage(root)
     result = {
         "used_bytes": used_bytes,
         "logical_bytes": logical_bytes,
         "saved_bytes": max(0, logical_bytes - used_bytes),
         "compressed_files": compressed_files,
+        "categories": categories,
         "disk_free_bytes": du.free,
         "disk_total_bytes": du.total,
     }
     with _STORAGE_CACHE_LOCK:
-        _DISK_USAGE_CACHE[cache_key] = (dict(result), now)
+        cached_copy = dict(result)
+        cached_copy["categories"] = dict(categories)
+        _DISK_USAGE_CACHE[cache_key] = (cached_copy, now)
     return result
 
 

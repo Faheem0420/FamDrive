@@ -607,6 +607,10 @@ def create_app(
     def serve_index():
         return FileResponse(static_dir / "index.html")
 
+    @system_router.get("/favicon.ico", include_in_schema=False)
+    def serve_favicon():
+        return FileResponse(static_dir / "assets" / "favicon.png", media_type="image/png")
+
     @system_router.get("/s/{share_id}", include_in_schema=False)
     def serve_share_page(share_id: str):
         return FileResponse(static_dir / "share.html")
@@ -726,18 +730,24 @@ def create_app(
         safe_token = html.escape(token, quote=True)
         pair_csrf = secrets.token_urlsafe(18)
         resp = HTMLResponse(
-            "<!DOCTYPE html><html><head><meta charset='UTF-8'>"
+            "<!DOCTYPE html><html lang='en'><head><meta charset='UTF-8'>"
             "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-            "<title>Pair Device — FamDrive</title>"
+            "<title>Pair Device — FamCloud</title>"
+            "<link rel='icon' type='image/png' href='/static/assets/favicon.png'>"
             "<link rel='stylesheet' href='/static/style.css'></head>"
-            "<body class='pair-page'>"
+            "<body class='pair-page luminous-sky'>"
+            "<canvas id='sky-webgl-canvas' class='sky-canvas' aria-hidden='true'></canvas>"
             "<div class='pair-card'>"
-            "<h2 class='pair-title'>Connect to FamDrive</h2>"
-            "<p class='pair-desc'>Tap below to sign this device into your personal cloud.</p>"
+            "<img src='/static/assets/logo-full.webp' class='pair-logo' alt='FamCloud'>"
+            "<div class='pair-badge'>Single-Use Verified Token</div>"
+            "<h2 class='pair-title'>Pair This Phone</h2>"
+            "<p class='pair-desc'>Tap below to authorize this device onto your private FamCloud drive without typing your password.</p>"
             f"<form method='POST' action='/pair/{safe_token}'>"
             f"<input type='hidden' name='csrf_token' value='{pair_csrf}'>"
-            "<button type='submit' class='pair-btn'>Sign In</button>"
-            "</form></div></body></html>"
+            "<button type='submit' class='pair-btn'>Sign In to FamCloud</button>"
+            "</form></div>"
+            "<script src='/static/fx3d.js'></script>"
+            "</body></html>"
         )
         resp.headers["Cache-Control"] = "no-store"
         resp.set_cookie(
@@ -756,24 +766,36 @@ def create_app(
         cookie_csrf = request.cookies.get(PAIR_CSRF_COOKIE, "")
         if not cookie_csrf or not csrf_token or not hmac.compare_digest(csrf_token, cookie_csrf):
             resp = HTMLResponse(
-                "<!DOCTYPE html><html><head><meta charset='UTF-8'>"
+                "<!DOCTYPE html><html lang='en'><head><meta charset='UTF-8'>"
+                "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+                "<title>Pairing Failed — FamCloud</title>"
+                "<link rel='icon' type='image/png' href='/static/assets/favicon.png'>"
                 "<link rel='stylesheet' href='/static/style.css'></head>"
-                "<body class='pair-page'><div class='pair-card'>"
+                "<body class='pair-page luminous-sky'>"
+                "<canvas id='sky-webgl-canvas' class='sky-canvas' aria-hidden='true'></canvas>"
+                "<div class='pair-card'>"
+                "<img src='/static/assets/logo-full.webp' class='pair-logo' alt='FamCloud'>"
                 "<h2 class='pair-title'>Pairing Verification Failed</h2>"
                 "<p class='pair-desc'>Open the pairing link directly from your QR code and try again.</p>"
-                "</div></body></html>",
+                "</div><script src='/static/fx3d.js'></script></body></html>",
                 status_code=403,
             )
             resp.headers["Cache-Control"] = "no-store"
             return resp
         if not auth.consume_pair_token(db, token):
             resp = HTMLResponse(
-                "<!DOCTYPE html><html><head><meta charset='UTF-8'>"
+                "<!DOCTYPE html><html lang='en'><head><meta charset='UTF-8'>"
+                "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+                "<title>Link Expired — FamCloud</title>"
+                "<link rel='icon' type='image/png' href='/static/assets/favicon.png'>"
                 "<link rel='stylesheet' href='/static/style.css'></head>"
-                "<body class='pair-page'><div class='pair-card'>"
+                "<body class='pair-page luminous-sky'>"
+                "<canvas id='sky-webgl-canvas' class='sky-canvas' aria-hidden='true'></canvas>"
+                "<div class='pair-card'>"
+                "<img src='/static/assets/logo-full.webp' class='pair-logo' alt='FamCloud'>"
                 "<h2 class='pair-title'>QR Pairing Link Expired or Already Used</h2>"
-                "<p class='pair-desc'>Generate a fresh QR code in FamDrive on your computer and scan again.</p>"
-                "</div></body></html>",
+                "<p class='pair-desc'>Generate a fresh QR code in FamCloud on your computer and scan again.</p>"
+                "</div><script src='/static/fx3d.js'></script></body></html>",
                 status_code=401,
             )
             resp.headers["Cache-Control"] = "no-store"

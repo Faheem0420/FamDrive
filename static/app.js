@@ -1,7 +1,11 @@
-/* FamDrive frontend — vanilla JS, zero build tools. */
+/* FamCloud frontend — vanilla JS, strict-CSP safe, zero build tools. */
 const state = {
   currentPath: "",
   activeTab: "files",
+  viewMode: "list",
+  inspectorDismissed: false,
+  selectedPath: null,
+  lastItems: [],
   vaultInitialized: false,
   vaultUnlocked: false,
 };
@@ -29,6 +33,20 @@ function fmtBytes(bytes) {
   return `${val.toFixed(1)} ${units[i]}`;
 }
 
+function fmtDate(epochSec) {
+  if (!epochSec) return "-";
+  try {
+    return new Date(epochSec * 1000).toLocaleString(undefined, {
+      month: "short",
+      day: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+  } catch (_err) {
+    return "-";
+  }
+}
+
 function showToast(msg) {
   const el = $("toast");
   el.textContent = msg;
@@ -53,6 +71,82 @@ async function api(url, opts = {}) {
   return res.json();
 }
 
+// --- Theme (Light / Dark) & Password Toggles ---
+
+function applyTheme(theme) {
+  const mode = theme === "dark" ? "dark" : "light";
+  document.documentElement.setAttribute("data-theme", mode);
+  try {
+    localStorage.setItem("famcloud-theme", mode);
+  } catch (_err) {
+    /* ignore storage disabled */
+  }
+  const isDark = mode === "dark";
+  const deskIcon = $("theme-desktop-icon");
+  const deskLabel = $("theme-desktop-label");
+  const mobIcon = $("theme-mobile-icon");
+  if (deskIcon) deskIcon.innerHTML = `<use href="#${isDark ? "ic-sun" : "ic-moon"}"/>`;
+  if (deskLabel) deskLabel.textContent = isDark ? "Light Mode" : "Dark Mode";
+  if (mobIcon) mobIcon.innerHTML = `<use href="#${isDark ? "ic-sun" : "ic-moon"}"/>`;
+}
+
+function toggleTheme() {
+  const current = document.documentElement.getAttribute("data-theme");
+  applyTheme(current === "dark" ? "light" : "dark");
+}
+
+(function initSavedTheme() {
+  let saved = "light";
+  try {
+    saved = localStorage.getItem("famcloud-theme") || "light";
+  } catch (_err) {
+    saved = "light";
+  }
+  applyTheme(saved);
+})();
+
+$("btn-theme-desktop").addEventListener("click", toggleTheme);
+$("btn-theme-mobile").addEventListener("click", toggleTheme);
+
+function bindPasswordEye(btnId, inputId) {
+  const btn = $(btnId);
+  const inp = $(inputId);
+  if (!btn || !inp) return;
+  btn.addEventListener("click", () => {
+    const show = inp.type === "password";
+    inp.type = show ? "text" : "password";
+    const useEl = btn.querySelector("use");
+    if (useEl) useEl.setAttribute("href", show ? "#ic-eye-off" : "#ic-eye");
+  });
+}
+
+bindPasswordEye("toggle-login-pw", "login-pw");
+bindPasswordEye("toggle-vault-pw", "vault-unlock-pw");
+
+// --- Folded-Corner Document Vector Badges ---
+
+function fileBadgeMeta(item) {
+  if (item.is_dir) return { label: "DIR", fill: "#EEF3FF", stroke: "#1E4ED8", tag: "#1E4ED8" };
+  const dotIdx = item.name.lastIndexOf(".");
+  const ext = dotIdx > 0 ? item.name.slice(dotIdx + 1, dotIdx + 5).toUpperCase() : "";
+  if (item.kind === "pdf") return { label: "PDF", fill: "#FEF2F2", stroke: "#DC2626", tag: "#DC2626" };
+  if (item.kind === "image") return { label: ext || "IMG", fill: "#EEF3FF", stroke: "#1E4ED8", tag: "#1E4ED8" };
+  if (item.kind === "video") return { label: ext || "VID", fill: "#F1F2F4", stroke: "#111318", tag: "#111318" };
+  if (item.kind === "audio") return { label: ext || "AUD", fill: "#FFFBEB", stroke: "#B45309", tag: "#B45309" };
+  if (item.kind === "text") return { label: ext || "TXT", fill: "#F0FDF4", stroke: "#15803D", tag: "#15803D" };
+  return { label: ext || "FILE", fill: "#F1F2F4", stroke: "#525866", tag: "#525866" };
+}
+
+function fileTypeSvg(item) {
+  const t = fileBadgeMeta(item);
+  return `<svg viewBox="0 0 36 42" class="file-doc-svg" aria-hidden="true">
+    <path d="M5 1h17l9 9v27a4 4 0 0 1-4 4H5a4 4 0 0 1-4-4V5a4 4 0 0 1 4-4Z" fill="${t.fill}" stroke="${t.stroke}" stroke-opacity="0.28" stroke-width="1.2"/>
+    <path d="M22 1v7a2 2 0 0 0 2 2h7" fill="none" stroke="${t.stroke}" stroke-opacity="0.32" stroke-width="1.2"/>
+    <rect x="4" y="22" width="24" height="12" rx="3" fill="${t.tag}"/>
+    <text x="16" y="30.5" text-anchor="middle" fill="#FFFFFF" font-family="JetBrains Mono, monospace" font-size="7" font-weight="600">${esc(t.label)}</text>
+  </svg>`;
+}
+
 // --- Boot & Auth ---
 
 async function boot() {
@@ -75,6 +169,7 @@ async function boot() {
   const hashTab = window.location.hash.replace("#", "");
   const initialTab = ["files", "gallery", "drop", "shares", "vault"].includes(hashTab) ? hashTab : "files";
   await refreshCompressionStatus();
+  refreshTunnelStatus().catch(() => {});
   switchTab(initialTab);
 }
 
@@ -118,23 +213,30 @@ $("login-form").addEventListener("submit", async (e) => {
   }
 });
 
-$("logout-btn").addEventListener("click", async () => {
+async function handleLogout() {
+  closeMobileDrawer();
   await api("/api/auth/logout", { method: "POST" });
   clearRecoveryDom();
   pairQrLoaded = false;
   await boot();
-});
+}
 
-$("logout-all-btn").addEventListener("click", async () => {
+async function handleLogoutAll() {
   if (!confirm("Sign out all paired phones and browsers everywhere?")) return;
+  closeMobileDrawer();
   await api("/api/auth/logout-all", { method: "POST" });
   clearRecoveryDom();
   pairQrLoaded = false;
   showToast("Signed out all devices");
   await boot();
-});
+}
 
-// --- Navigation ---
+$("logout-btn").addEventListener("click", handleLogout);
+$("logout-all-btn").addEventListener("click", handleLogoutAll);
+$("mob-logout-btn").addEventListener("click", handleLogout);
+$("mob-logout-all-btn").addEventListener("click", handleLogoutAll);
+
+// --- Navigation & Mobile Drawer ---
 
 let pairQrLoaded = false;
 
@@ -146,6 +248,9 @@ function switchTab(tab) {
   document.querySelectorAll(".tab-panel").forEach((p) => {
     p.classList.toggle("hidden", p.id !== `tab-${tab}`);
   });
+  if (tab !== "vault" && window.FamCloudVaultFX) {
+    window.FamCloudVaultFX.stop();
+  }
   if (tab === "files") loadFiles(state.currentPath);
   if (tab === "gallery") loadGallery();
   if (tab === "drop") {
@@ -161,20 +266,64 @@ document.querySelectorAll(".nav-btn").forEach((btn) => {
   btn.addEventListener("click", () => switchTab(btn.dataset.tab));
 });
 
+function closeMobileDrawer() {
+  $("mobile-drawer").classList.add("hidden");
+}
+
+$("btn-mobile-menu").addEventListener("click", () => $("mobile-drawer").classList.remove("hidden"));
+$("drawer-close-btn").addEventListener("click", closeMobileDrawer);
+$("mobile-drawer").addEventListener("click", (e) => {
+  if (e.target === $("mobile-drawer")) closeMobileDrawer();
+});
+
+$("mob-btn-new-folder").addEventListener("click", () => {
+  closeMobileDrawer();
+  $("btn-new-folder").click();
+});
+
+// --- Storage Telemetry Radial Gauge & Compression ---
+
 function renderStorageStats(s) {
   if (!s) return;
   const total = Math.max(s.disk_total_bytes, 1);
-  const diskUsedPct = Math.min(100, Math.round(((total - s.disk_free_bytes) / total) * 100));
-  $("storage-label").textContent = `${fmtBytes(s.used_bytes)} in drive`;
-  $("storage-bar").value = diskUsedPct;
-  $("storage-sub").textContent = `${fmtBytes(s.disk_free_bytes)} free on SSD`;
-  const savedEl = $("storage-saved");
-  if (s.saved_bytes > 0) {
-    savedEl.textContent = `Saved ${fmtBytes(s.saved_bytes)} compressed`;
-    savedEl.classList.remove("hidden");
+  const diskUsedPct = Math.min(100, Math.max(0, Math.round(((total - s.disk_free_bytes) / total) * 100)));
+  const circ = 402.12; // 2 * pi * 64
+  const arcLen = (diskUsedPct / 100) * circ;
+  const offset = Math.max(0, circ - arcLen);
+
+  $("storage-ring-arc").setAttribute("stroke-dashoffset", offset.toFixed(2));
+  if (diskUsedPct >= 6) {
+    const tipDash = 22;
+    const tipStart = Math.max(0, arcLen - tipDash);
+    $("storage-ring-tip").setAttribute("stroke-dasharray", `${tipDash} ${Math.ceil(circ + 1)}`);
+    $("storage-ring-tip").setAttribute("stroke-dashoffset", (-tipStart).toFixed(2));
   } else {
-    savedEl.classList.add("hidden");
+    $("storage-ring-tip").setAttribute("stroke-dasharray", "0 403");
   }
+
+  $("storage-pct").textContent = `${diskUsedPct}%`;
+  $("storage-used-gb").textContent = `${fmtBytes(s.used_bytes)}`;
+  $("storage-total-gb").textContent = `${fmtBytes(s.disk_free_bytes)} free`;
+  $("storage-meta-sub").textContent =
+    s.compressed_files > 0
+      ? `${s.compressed_files} compressed file(s) • ${fmtBytes(s.disk_free_bytes)} free on SSD`
+      : `${fmtBytes(s.disk_free_bytes)} free of ${fmtBytes(total)} SSD`;
+
+  const savedPill = $("storage-saved-pill");
+  if (s.saved_bytes > 0) {
+    savedPill.textContent = `${fmtBytes(s.saved_bytes)} zstd saved`;
+    savedPill.classList.remove("hidden");
+  } else {
+    savedPill.classList.add("hidden");
+  }
+
+  const cats = s.categories || { video: 0, image: 0, docs: 0, other: 0 };
+  const denom = Math.max(s.used_bytes || 0, 1);
+  const pctFor = (val) => (s.used_bytes > 0 ? `${Math.round((val / denom) * 100)}%` : "0%");
+  $("cat-video").textContent = pctFor(cats.video || 0);
+  $("cat-image").textContent = pctFor(cats.image || 0);
+  $("cat-docs").textContent = pctFor(cats.docs || 0);
+  $("cat-other").textContent = pctFor(cats.other || 0);
 }
 
 async function refreshStorage() {
@@ -184,20 +333,23 @@ async function refreshStorage() {
 async function refreshCompressionStatus() {
   const c = await api("/api/compression/status");
   $("compress-toggle").checked = c.enabled;
+  $("mob-compress-toggle").checked = c.enabled;
   $("compress-engine").textContent = c.engine;
   renderStorageStats(c.stats);
 }
 
-$("compress-toggle").addEventListener("change", async (e) => {
+async function handleCompressionToggle(enabled) {
+  $("compress-toggle").checked = enabled;
+  $("mob-compress-toggle").checked = enabled;
   const out = await api("/api/compression/toggle", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ enabled: e.target.checked }),
+    body: JSON.stringify({ enabled }),
   });
   showToast(`Lossless compression ${out.enabled ? "enabled" : "paused"}`);
-});
+}
 
-$("btn-optimize-existing").addEventListener("click", async () => {
+async function handleOptimizeExisting() {
   const res = await api("/api/compression/optimize", { method: "POST" });
   showToast(
     res.compressed > 0
@@ -206,18 +358,26 @@ $("btn-optimize-existing").addEventListener("click", async () => {
   );
   await refreshStorage();
   if (state.activeTab === "files") loadFiles(state.currentPath);
+}
+
+$("compress-toggle").addEventListener("change", (e) => handleCompressionToggle(e.target.checked));
+$("mob-compress-toggle").addEventListener("change", (e) => handleCompressionToggle(e.target.checked));
+$("btn-optimize-existing").addEventListener("click", handleOptimizeExisting);
+$("mob-btn-optimize").addEventListener("click", async () => {
+  closeMobileDrawer();
+  await handleOptimizeExisting();
 });
 
-// --- Files & Resumable Uploads ---
+// --- Files, Folder Cards, Details Inspector & Mobile Bottom Sheet ---
 
 function renderBreadcrumbs(path) {
   const parts = path ? path.split("/") : [];
-  const crumbs = [`<span class="crumb ${parts.length === 0 ? "current" : ""}" data-path="">Home</span>`];
+  const crumbs = [`<span class="crumb ${parts.length === 0 ? "current" : ""}" data-path="">My Cloud</span>`];
   let acc = "";
   parts.forEach((p, idx) => {
     acc = acc ? `${acc}/${p}` : p;
     const isLast = idx === parts.length - 1;
-    crumbs.push(`<span>/</span><span class="crumb ${isLast ? "current" : ""}" data-path="${esc(acc)}">${esc(p)}</span>`);
+    crumbs.push(`<span class="subtle-text">/</span><span class="crumb ${isLast ? "current" : ""}" data-path="${esc(acc)}">${esc(p)}</span>`);
   });
   $("breadcrumbs").innerHTML = crumbs.join(" ");
   $("breadcrumbs").querySelectorAll(".crumb").forEach((el) => {
@@ -227,6 +387,190 @@ function renderBreadcrumbs(path) {
   });
 }
 
+async function renameItemPrompt(item) {
+  const next = prompt("New name:", item.name);
+  if (!next || next === item.name) return;
+  try {
+    await api("/api/files/rename", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: item.path, new_name: next }),
+    });
+    if (state.selectedPath === item.path) state.selectedPath = null;
+    loadFiles(state.currentPath);
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+async function moveItemPrompt(item) {
+  const dst = prompt("Move to folder path (leave blank for Home):", "");
+  if (dst === null) return;
+  try {
+    await api("/api/files/move", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ src: item.path, dst_folder: dst.trim() }),
+    });
+    if (state.selectedPath === item.path) state.selectedPath = null;
+    loadFiles(state.currentPath);
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+async function deleteItemConfirm(item) {
+  if (!confirm(`Delete "${item.name}"?`)) return;
+  try {
+    await api(`/api/files?path=${encodeURIComponent(item.path)}`, { method: "DELETE" });
+    if (state.selectedPath === item.path) {
+      state.selectedPath = null;
+      $("details-inspector").classList.add("hidden");
+    }
+    await refreshStorage();
+    loadFiles(state.currentPath);
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+function populateInspector(item) {
+  state.selectedPath = item.path;
+  if (state.inspectorDismissed) {
+    $("btn-show-inspector").classList.remove("hidden");
+    return;
+  }
+
+  const box = $("insp-preview-box");
+  if (item.kind === "image") {
+    box.innerHTML = `<img src="/api/thumb?path=${encodeURIComponent(item.path)}" alt="${esc(item.name)}">`;
+  } else {
+    box.innerHTML = fileTypeSvg(item);
+  }
+
+  $("insp-name").textContent = item.name;
+  $("insp-kind").textContent = item.compressed
+    ? `${item.kind.toUpperCase()} • Compressed (${item.algo || "zstd"})`
+    : `${item.kind.toUpperCase()} • Native file`;
+  $("insp-orig").textContent = fmtBytes(item.size);
+  $("insp-disk").textContent = fmtBytes(item.disk_size);
+  $("insp-saved").textContent = item.compressed ? `-${item.saved_pct}% (${fmtBytes(item.saved_bytes)})` : "0%";
+  $("insp-mime").textContent = item.mime || "-";
+  $("insp-date").textContent = fmtDate(item.mtime);
+  $("insp-path").textContent = `/${item.path}`;
+
+  const actWrap = $("insp-actions");
+  actWrap.innerHTML = `
+    <button type="button" id="insp-act-preview" class="btn primary small">Preview</button>
+    <a class="btn ghost small" href="/api/download?path=${encodeURIComponent(item.path)}" download>Download</a>
+    <button type="button" id="insp-act-share" class="btn ghost small">Share</button>
+    <button type="button" id="insp-act-rename" class="btn ghost small">Rename</button>
+    <button type="button" id="insp-act-move" class="btn ghost small">Move</button>
+    <button type="button" id="insp-act-delete" class="btn danger small">Delete</button>
+  `;
+  $("insp-act-preview").addEventListener("click", () => openPreview(item));
+  $("insp-act-share").addEventListener("click", () => openShareModal("download", item.path, item.name));
+  $("insp-act-rename").addEventListener("click", () => renameItemPrompt(item));
+  $("insp-act-move").addEventListener("click", () => moveItemPrompt(item));
+  $("insp-act-delete").addEventListener("click", () => deleteItemConfirm(item));
+
+  $("details-inspector").classList.remove("hidden");
+  $("btn-show-inspector").classList.add("hidden");
+}
+
+function openMobileSheet(item) {
+  $("sheet-file-name").textContent = item.name;
+  $("sheet-file-meta").textContent = item.is_dir
+    ? `Folder • ${item.child_count || 0} item(s)`
+    : item.compressed
+      ? `${fmtBytes(item.disk_size)} on SSD (-${item.saved_pct}% ${item.algo})`
+      : `${fmtBytes(item.size)} • ${fmtDate(item.mtime)}`;
+
+  const acts = $("sheet-actions");
+  if (item.is_dir) {
+    acts.innerHTML = `
+      <button type="button" id="sh-open" class="btn primary small">Open Folder</button>
+      <button type="button" id="sh-drop" class="btn ghost small">Drop Link</button>
+      <button type="button" id="sh-rename" class="btn ghost small">Rename</button>
+      <button type="button" id="sh-move" class="btn ghost small">Move</button>
+      <button type="button" id="sh-del" class="btn danger small">Delete</button>
+    `;
+    $("sh-open").addEventListener("click", () => {
+      closeMobileSheet();
+      loadFiles(item.path);
+    });
+    $("sh-drop").addEventListener("click", () => {
+      closeMobileSheet();
+      openShareModal("drop", item.path, item.name);
+    });
+  } else {
+    acts.innerHTML = `
+      <a class="btn primary small" href="/api/download?path=${encodeURIComponent(item.path)}" download>Download</a>
+      <button type="button" id="sh-preview" class="btn ghost small">Preview</button>
+      <button type="button" id="sh-share" class="btn ghost small">Share</button>
+      <button type="button" id="sh-rename" class="btn ghost small">Rename</button>
+      <button type="button" id="sh-move" class="btn ghost small">Move</button>
+      <button type="button" id="sh-del" class="btn danger small">Delete</button>
+    `;
+    $("sh-preview").addEventListener("click", () => {
+      closeMobileSheet();
+      openPreview(item);
+    });
+    $("sh-share").addEventListener("click", () => {
+      closeMobileSheet();
+      openShareModal("download", item.path, item.name);
+    });
+  }
+  $("sh-rename").addEventListener("click", () => {
+    closeMobileSheet();
+    renameItemPrompt(item);
+  });
+  $("sh-move").addEventListener("click", () => {
+    closeMobileSheet();
+    moveItemPrompt(item);
+  });
+  $("sh-del").addEventListener("click", () => {
+    closeMobileSheet();
+    deleteItemConfirm(item);
+  });
+  $("mobile-sheet").classList.remove("hidden");
+}
+
+function closeMobileSheet() {
+  $("mobile-sheet").classList.add("hidden");
+}
+
+$("sheet-close-btn").addEventListener("click", closeMobileSheet);
+$("mobile-sheet").addEventListener("click", (e) => {
+  if (e.target === $("mobile-sheet")) closeMobileSheet();
+});
+
+$("btn-close-inspector").addEventListener("click", () => {
+  state.inspectorDismissed = true;
+  $("details-inspector").classList.add("hidden");
+  if (state.selectedPath) $("btn-show-inspector").classList.remove("hidden");
+});
+
+$("btn-show-inspector").addEventListener("click", () => {
+  state.inspectorDismissed = false;
+  const sel = state.lastItems.find((i) => !i.is_dir && i.path === state.selectedPath);
+  if (sel) populateInspector(sel);
+});
+
+$("btn-view-list").addEventListener("click", () => {
+  state.viewMode = "list";
+  $("btn-view-list").classList.add("active");
+  $("btn-view-grid").classList.remove("active");
+  renderFileList(state.lastItems);
+});
+
+$("btn-view-grid").addEventListener("click", () => {
+  state.viewMode = "grid";
+  $("btn-view-grid").classList.add("active");
+  $("btn-view-list").classList.remove("active");
+  renderFileList(state.lastItems);
+});
+
 async function loadFiles(path = "") {
   state.currentPath = path;
   renderBreadcrumbs(path);
@@ -235,88 +579,111 @@ async function loadFiles(path = "") {
 }
 
 function renderFileList(items) {
+  state.lastItems = items || [];
+  const foldersSection = $("folders-section");
+  const foldersGrid = $("folders-grid");
+  const filesLabel = $("files-section-label");
   const list = $("files-list");
   const empty = $("files-empty");
-  list.innerHTML = "";
-  empty.classList.toggle("hidden", items.length > 0);
 
-  items.forEach((item) => {
+  foldersGrid.innerHTML = "";
+  list.innerHTML = "";
+  list.classList.toggle("grid-mode", state.viewMode === "grid");
+
+  const dirs = state.lastItems.filter((item) => item.is_dir);
+  const regularFiles = state.lastItems.filter((item) => !item.is_dir);
+
+  foldersSection.classList.toggle("hidden", dirs.length === 0);
+  filesLabel.classList.toggle("hidden", dirs.length === 0 || regularFiles.length === 0);
+  empty.classList.toggle("hidden", state.lastItems.length > 0);
+
+  dirs.forEach((dir, idx) => {
+    const card = document.createElement("div");
+    card.className = `folder-card${idx === 0 ? " selected" : ""}`;
+    const count = typeof dir.child_count === "number" ? dir.child_count : 0;
+    card.innerHTML = `
+      <div class="folder-card-top">
+        <span class="folder-emblem">
+          <svg class="icon"><use href="#ic-folder-solid"/></svg>
+        </span>
+        <button type="button" class="btn ghost icon-only act-folder-more" aria-label="Folder actions">
+          <svg class="icon icon-sm"><use href="#ic-more"/></svg>
+        </button>
+      </div>
+      <div>
+        <div class="folder-card-name">${esc(dir.name)}</div>
+        <div class="muted tiny mono mt-xs">${count} ${count === 1 ? "item" : "items"}</div>
+      </div>
+    `;
+    card.addEventListener("click", (e) => {
+      if (e.target.closest(".act-folder-more")) return;
+      loadFiles(dir.path);
+    });
+    card.querySelector(".act-folder-more").addEventListener("click", (e) => {
+      e.stopPropagation();
+      openMobileSheet(dir);
+    });
+    foldersGrid.appendChild(card);
+  });
+
+  regularFiles.forEach((item) => {
     const row = document.createElement("div");
-    row.className = "file-row";
-    const badge = item.is_dir ? "DIR" : item.kind.slice(0, 3).toUpperCase();
-    const meta = item.is_dir
-      ? "Folder"
-      : item.compressed
-        ? `${fmtBytes(item.size)} (${fmtBytes(item.disk_size)} on SSD)`
-        : fmtBytes(item.size);
+    const isSelected = item.path === state.selectedPath;
+    row.className = `file-row${isSelected ? " selected" : ""}`;
+    const meta = item.compressed
+      ? `${fmtBytes(item.disk_size)} on SSD (from ${fmtBytes(item.size)})`
+      : fmtBytes(item.size);
     const compPill = item.compressed
       ? `<span class="pill green ml-xs">-${item.saved_pct}% ${esc(item.algo)}</span>`
       : "";
     row.innerHTML = `
       <div class="file-main">
-        <span class="file-icon ${item.is_dir ? "folder" : ""}">${esc(badge)}</span>
+        ${fileTypeSvg(item)}
         <div class="min-w-0">
           <div class="file-name">${esc(item.name)}${compPill}</div>
-          <div class="muted tiny">${esc(meta)}</div>
+          <div class="muted tiny mono">${esc(meta)} • ${esc(fmtDate(item.mtime))}</div>
         </div>
       </div>
       <div class="file-actions">
-        ${item.is_dir ? `<button class="btn ghost small act-drop">Drop Link</button>` : `<button class="btn ghost small act-share">Share</button><a class="btn ghost small" href="/api/download?path=${encodeURIComponent(item.path)}" download>Download</a>`}
-        <button class="btn ghost small act-rename">Rename</button>
-        <button class="btn ghost small act-move">Move</button>
-        <button class="btn danger small act-del">Delete</button>
+        <button class="btn ghost small act-share" type="button">Share</button>
+        <a class="btn ghost small" href="/api/download?path=${encodeURIComponent(item.path)}" download>Download</a>
+        <button class="btn ghost small act-rename" type="button">Rename</button>
+        <button class="btn ghost small act-move" type="button">Move</button>
+        <button class="btn danger small act-del" type="button">Delete</button>
       </div>
+      <button class="file-more-mobile" type="button" aria-label="File actions">
+        <svg class="icon"><use href="#ic-more"/></svg>
+      </button>
     `;
 
     row.querySelector(".file-main").addEventListener("click", () => {
-      if (item.is_dir) loadFiles(item.path);
-      else openPreview(item);
-    });
-    if (item.is_dir) {
-      row.querySelector(".act-drop").addEventListener("click", () => openShareModal("drop", item.path, item.name));
-    } else {
-      row.querySelector(".act-share").addEventListener("click", () => openShareModal("download", item.path, item.name));
-    }
-    row.querySelector(".act-rename").addEventListener("click", async () => {
-      const next = prompt("New name:", item.name);
-      if (!next || next === item.name) return;
-      try {
-        await api("/api/files/rename", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ path: item.path, new_name: next }),
-        });
-        loadFiles(state.currentPath);
-      } catch (err) {
-        showToast(err.message);
+      if (window.matchMedia("(max-width: 1024px)").matches) {
+        openPreview(item);
+      } else {
+        document.querySelectorAll(".file-row.selected").forEach((el) => el.classList.remove("selected"));
+        row.classList.add("selected");
+        populateInspector(item);
       }
     });
-    row.querySelector(".act-move").addEventListener("click", async () => {
-      const dst = prompt("Move to folder path (leave blank for Home):", "");
-      if (dst === null) return;
-      try {
-        await api("/api/files/move", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ src: item.path, dst_folder: dst.trim() }),
-        });
-        loadFiles(state.currentPath);
-      } catch (err) {
-        showToast(err.message);
-      }
+    row.querySelector(".file-main").addEventListener("dblclick", () => openPreview(item));
+    row.querySelector(".file-more-mobile").addEventListener("click", (e) => {
+      e.stopPropagation();
+      openMobileSheet(item);
     });
-    row.querySelector(".act-del").addEventListener("click", async () => {
-      if (!confirm(`Delete "${item.name}"?`)) return;
-      try {
-        await api(`/api/files?path=${encodeURIComponent(item.path)}`, { method: "DELETE" });
-        await refreshStorage();
-        loadFiles(state.currentPath);
-      } catch (err) {
-        showToast(err.message);
-      }
-    });
+    row.querySelector(".act-share").addEventListener("click", () => openShareModal("download", item.path, item.name));
+    row.querySelector(".act-rename").addEventListener("click", () => renameItemPrompt(item));
+    row.querySelector(".act-move").addEventListener("click", () => moveItemPrompt(item));
+    row.querySelector(".act-del").addEventListener("click", () => deleteItemConfirm(item));
     list.appendChild(row);
   });
+
+  if (regularFiles.length > 0 && !window.matchMedia("(max-width: 1024px)").matches) {
+    const selected = regularFiles.find((f) => f.path === state.selectedPath) || regularFiles[0];
+    if (selected) populateInspector(selected);
+  } else if (regularFiles.length === 0) {
+    $("details-inspector").classList.add("hidden");
+    $("btn-show-inspector").classList.add("hidden");
+  }
 }
 
 let searchTimer = null;
@@ -350,6 +717,8 @@ $("btn-new-folder").addEventListener("click", async () => {
 $("btn-folder-drop").addEventListener("click", () => {
   openShareModal("drop", state.currentPath, state.currentPath || "Home Folder");
 });
+
+// --- Resumable Chunked Uploads (Pause / Resume / Cancel) ---
 
 const uploadCtrl = {
   running: false,
@@ -499,7 +868,7 @@ async function uploadFilesChunked(fileList, folder = state.currentPath) {
     }
 
     if (!uploadCtrl.cancelled && uploadedCount > 0) {
-      showToast(`Uploaded ${uploadedCount} file(s)!`);
+      showToast(`Uploaded ${uploadedCount} file(s)`);
     }
     await refreshStorage();
     if (state.activeTab === "files") loadFiles(state.currentPath);
@@ -559,7 +928,7 @@ async function openPreview(item) {
     pre.textContent = txt;
     body.appendChild(pre);
   } else {
-    body.innerHTML = `<p class="muted">Preview not available for this file type. Click Download above.</p>`;
+    body.innerHTML = `<p class="muted small">Preview not available for this file type. Click Download above.</p>`;
   }
   $("preview-modal").classList.remove("hidden");
 }
@@ -583,7 +952,7 @@ async function loadGallery() {
     if (item.kind === "image") {
       tile.innerHTML = `<img loading="lazy" src="/api/thumb?path=${encodeURIComponent(item.path)}" alt="${esc(item.name)}">`;
     } else {
-      tile.innerHTML = `<div class="video-badge">VIDEO<br>${esc(item.name.slice(0, 18))}</div>`;
+      tile.innerHTML = `<div class="video-badge"><svg class="icon icon-sm"><use href="#ic-video"/></svg><div>${esc(item.name.slice(0, 18))}</div></div>`;
     }
     tile.addEventListener("click", () => openPreview(item));
     grid.appendChild(tile);
@@ -623,6 +992,9 @@ async function refreshTunnelStatus() {
   const btn = $("btn-tunnel-toggle");
   const urlBox = $("tunnel-url-box");
   const errEl = $("tunnel-error");
+  const topDot = $("topbar-tunnel-dot");
+  const topTxt = $("topbar-tunnel-text");
+  const mobTxt = $("mob-tunnel-status");
 
   errEl.classList.toggle("hidden", !snap.error);
   errEl.textContent = snap.error || "";
@@ -630,8 +1002,11 @@ async function refreshTunnelStatus() {
   if (snap.status === "running") {
     pill.textContent = "Live Over HTTPS";
     pill.className = "pill green";
+    topDot.classList.add("live");
+    topTxt.textContent = "Tunnel HTTPS";
+    mobTxt.textContent = "Cloudflare HTTPS Active";
     btn.textContent = "Stop Tunnel";
-    btn.className = "btn danger";
+    btn.className = "btn danger pill-btn";
     btn.disabled = false;
     urlBox.classList.remove("hidden");
     $("tunnel-url-input").value = snap.public_url || "";
@@ -639,28 +1014,37 @@ async function refreshTunnelStatus() {
   } else if (snap.status === "downloading" || snap.status === "starting") {
     pill.textContent = snap.status === "downloading" ? "Downloading cloudflared..." : "Starting Bridge...";
     pill.className = "pill";
+    topDot.classList.remove("live");
+    topTxt.textContent = "Starting Tunnel...";
+    mobTxt.textContent = pill.textContent;
     btn.textContent = "Stop";
-    btn.className = "btn secondary";
+    btn.className = "btn secondary pill-btn";
     btn.disabled = false;
     urlBox.classList.add("hidden");
   } else if (snap.status === "error") {
     pill.textContent = "Error";
     pill.className = "pill";
+    topDot.classList.remove("live");
+    topTxt.textContent = "Tunnel Error";
+    mobTxt.textContent = "Error (check Phone & Remote)";
     btn.textContent = "Retry Remote Tunnel";
-    btn.className = "btn primary";
+    btn.className = "btn primary pill-btn";
     btn.disabled = false;
     urlBox.classList.add("hidden");
   } else {
     pill.textContent = "Local Wi-Fi Only";
     pill.className = "pill";
+    topDot.classList.remove("live");
+    topTxt.textContent = "Local Wi-Fi";
+    mobTxt.textContent = "Local Wi-Fi Only";
     btn.textContent = "Start Remote Tunnel";
-    btn.className = "btn primary";
+    btn.className = "btn primary pill-btn";
     btn.disabled = false;
     urlBox.classList.add("hidden");
   }
 
   const transitionedRunning = (snap.status === "running") !== (lastTunnelStatus === "running");
-  if (transitionedRunning) {
+  if (transitionedRunning && (state.activeTab === "drop" || pairQrLoaded)) {
     await loadPairQr();
   }
   lastTunnelStatus = snap.status;
@@ -688,7 +1072,7 @@ $("btn-tunnel-toggle").addEventListener("click", async () => {
 
 $("btn-tunnel-copy").addEventListener("click", async () => {
   await navigator.clipboard.writeText($("tunnel-url-input").value).catch(() => {});
-  showToast("HTTPS tunnel link copied!");
+  showToast("HTTPS tunnel link copied");
 });
 
 $("btn-refresh-qr").addEventListener("click", loadPairQr);
@@ -745,7 +1129,7 @@ $("share-form").addEventListener("submit", async (e) => {
 
 $("share-copy-btn").addEventListener("click", async () => {
   await navigator.clipboard.writeText($("share-created-url").value).catch(() => {});
-  showToast("Link copied!");
+  showToast("Link copied");
 });
 
 async function loadShares() {
@@ -760,23 +1144,23 @@ async function loadShares() {
     const status = s.expired ? "Expired" : s.exhausted ? "Burned" : "Active";
     const badge = s.kind === "drop" ? "Upload Drop" : (s.max_downloads === 1 ? "Burn-After-Read" : "Download");
     row.innerHTML = `
-      <div>
+      <div class="min-w-0">
         <div class="row-gap">
           <span class="pill">${esc(badge)}</span>
           <strong>${esc(s.label)}</strong>
-          <span class="muted tiny">${esc(status)} • hits: ${s.download_count}${s.max_downloads ? "/" + s.max_downloads : ""}</span>
+          <span class="muted tiny mono">${esc(status)} • hits: ${s.download_count}${s.max_downloads ? "/" + s.max_downloads : ""}</span>
         </div>
-        <div class="muted tiny">Target: /${esc(s.target_path)} ${s.has_passcode ? "• Passcode protected" : ""}</div>
+        <div class="muted tiny mono mt-xs">Target: /${esc(s.target_path)} ${s.has_passcode ? "• Passcode protected" : ""}</div>
       </div>
       <div class="row-gap">
-        <button class="btn secondary small act-copy">Copy Link</button>
-        <button class="btn danger small act-revoke">Revoke</button>
+        <button class="btn secondary small act-copy" type="button">Copy Link</button>
+        <button class="btn danger small act-revoke" type="button">Revoke</button>
       </div>
     `;
     row.querySelector(".act-copy").addEventListener("click", async () => {
       const full = s.url || `${window.location.origin}/s/${s.id}`;
       await navigator.clipboard.writeText(full).catch(() => {});
-      showToast("Link copied!");
+      showToast("Link copied");
     });
     row.querySelector(".act-revoke").addEventListener("click", async () => {
       await api(`/api/shares/${s.id}`, { method: "DELETE" });
@@ -804,10 +1188,30 @@ async function loadVault() {
   $("vault-locked-card").classList.toggle("hidden", !st.initialized || st.unlocked);
   $("vault-open-panel").classList.toggle("hidden", !st.unlocked);
 
+  if (window.FamCloudVaultFX) {
+    if (st.initialized && !st.unlocked && state.activeTab === "vault") {
+      $("vault-ring-status").textContent = "SEALED";
+      window.FamCloudVaultFX.setEnergy(0.2);
+      window.FamCloudVaultFX.start();
+    } else {
+      window.FamCloudVaultFX.stop();
+    }
+  }
+
   if (st.unlocked) {
     const data = await api("/api/vault/items");
     renderVaultItems(data.items);
   }
+}
+
+if ($("vault-unlock-pw")) {
+  $("vault-unlock-pw").addEventListener("input", () => {
+    const len = $("vault-unlock-pw").value.length;
+    $("vault-ring-status").textContent = len > 0 ? "DERIVING..." : "SEALED";
+    if (window.FamCloudVaultFX) {
+      window.FamCloudVaultFX.setEnergy(0.2 + len * 0.08);
+    }
+  });
 }
 
 function renderVaultItems(items) {
@@ -819,17 +1223,18 @@ function renderVaultItems(items) {
     const row = document.createElement("div");
     row.className = "file-row";
     const encId = encodeURIComponent(item.id);
+    const svgItem = { is_dir: false, name: item.name, kind: "other" };
     row.innerHTML = `
       <div class="file-main">
-        <span class="file-icon">AES</span>
-        <div>
+        ${fileTypeSvg(svgItem)}
+        <div class="min-w-0">
           <div class="file-name">${esc(item.name)}</div>
-          <div class="muted tiny">${fmtBytes(item.size)} • Encrypted on disk</div>
+          <div class="muted tiny mono">${fmtBytes(item.size)} • AES-256-GCM</div>
         </div>
       </div>
-      <div class="file-actions">
+      <div class="row-gap">
         <a class="btn secondary small" href="/api/vault/download/${encId}">Decrypt &amp; Download</a>
-        <button class="btn danger small act-vdel">Delete</button>
+        <button class="btn danger small act-vdel" type="button">Delete</button>
       </div>
     `;
     row.querySelector(".act-vdel").addEventListener("click", async () => {
@@ -879,6 +1284,7 @@ $("vault-unlock-form").addEventListener("submit", async (e) => {
     $("vault-unlock-pw").value = "";
     loadVault();
   } catch (err) {
+    if (window.FamCloudVaultFX) window.FamCloudVaultFX.flashError();
     showToast(err.message);
   }
 });
@@ -901,9 +1307,9 @@ $("vault-recover-form").addEventListener("submit", async (e) => {
       $("recovery-key-text").textContent = out.recovery_key;
       $("recovery-qr-box").innerHTML = out.recovery_qr_svg;
       $("vault-recovery-card").classList.remove("hidden");
-      showToast("Passphrase reset! Save your new rotated Emergency Key.");
+      showToast("Passphrase reset. Save your new rotated Emergency Key.");
     } else {
-      showToast("Vault passphrase reset & unlocked!");
+      showToast("Vault passphrase reset & unlocked");
       loadVault();
     }
   } catch (err) {
