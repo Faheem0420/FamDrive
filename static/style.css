@@ -358,6 +358,46 @@ input[type="number"]:focus {
     linear-gradient(180deg, #2230A0 0%, #3F5EE6 48%, #7E9CF8 82%, #DCE7FF 100%);
 }
 
+.luminous-sky::before,
+.luminous-sky::after {
+  content: "";
+  position: fixed;
+  inset: -15%;
+  pointer-events: none;
+  z-index: 0;
+}
+
+.luminous-sky::before {
+  background:
+    radial-gradient(45% 32% at 25% 74%, rgba(255, 255, 255, 0.55) 0%, transparent 70%),
+    radial-gradient(42% 30% at 72% 68%, rgba(255, 255, 255, 0.48) 0%, transparent 70%);
+  animation: fcCloudDriftA 22s ease-in-out infinite alternate;
+}
+
+.luminous-sky::after {
+  background:
+    radial-gradient(50% 34% at 60% 82%, rgba(236, 244, 255, 0.45) 0%, transparent 72%),
+    radial-gradient(38% 28% at 35% 60%, rgba(255, 255, 255, 0.32) 0%, transparent 68%);
+  animation: fcCloudDriftB 30s ease-in-out infinite alternate;
+}
+
+@keyframes fcCloudDriftA {
+  0% { transform: translate3d(-4%, 1%, 0) scale(1); }
+  100% { transform: translate3d(4%, -2%, 0) scale(1.06); }
+}
+
+@keyframes fcCloudDriftB {
+  0% { transform: translate3d(3%, -1%, 0) scale(1.03); }
+  100% { transform: translate3d(-4%, 2%, 0) scale(1); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .luminous-sky::before,
+  .luminous-sky::after {
+    animation: none;
+  }
+}
+
 .sky-canvas {
   position: fixed;
   inset: 0;

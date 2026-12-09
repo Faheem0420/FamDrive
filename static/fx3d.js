@@ -38,17 +38,22 @@
       "void main(){",
       "  vec2 uv=vUv;",
       "  float aspect=uRes.x/max(uRes.y,1.0);",
-      "  vec2 p=vec2((uv.x-0.5)*aspect,uv.y-0.5)+(uMouse-0.5)*0.05;",
-      "  float t=uTime*0.04;",
-      "  float q=fbm(p*2.1+vec2(t,-t*0.25));",
-      "  float r=fbm(p*2.9+q*1.25+vec2(-t*0.45,t*0.2));",
-      "  float horizonBand=smoothstep(0.92,0.04,uv.y);",
-      "  float clouds=smoothstep(0.36,0.84,r)*horizonBand;",
+      "  vec2 baseP=vec2((uv.x-0.5)*aspect,uv.y-0.5)+(uMouse-0.5)*0.08;",
+      "  float t1=uTime*0.14;",
+      "  vec2 p1=baseP*1.9+vec2(t1,-t1*0.22);",
+      "  float q1=fbm(p1);",
+      "  float c1=smoothstep(0.38,0.85,fbm(p1*1.35+q1*1.15));",
+      "  float t2=uTime*0.24;",
+      "  vec2 p2=baseP*2.7+vec2(-t2*0.85,t2*0.18);",
+      "  float q2=fbm(p2+vec2(q1*0.6));",
+      "  float c2=smoothstep(0.42,0.86,fbm(p2*1.2+q2*1.35));",
+      "  float horizonBand=smoothstep(0.94,0.05,uv.y);",
+      "  float cloudMix=clamp((c1*0.55+c2*0.72)*horizonBand,0.0,1.0);",
       "  vec3 zenithBlue=vec3(0.133,0.188,0.627);",
       "  vec3 midAzure=vec3(0.357,0.486,0.949);",
       "  vec3 cloudWhite=vec3(0.965,0.976,1.000);",
-      "  vec3 sky=mix(zenithBlue,midAzure,smoothstep(0.95,0.15,uv.y));",
-      "  sky=mix(sky,cloudWhite,clouds*0.86);",
+      "  vec3 sky=mix(zenithBlue,midAzure,smoothstep(0.95,0.14,uv.y));",
+      "  sky=mix(sky,cloudWhite,cloudMix*0.88);",
       "  gl_FragColor=vec4(sky,1.0);",
       "}",
     ].join("\n");
@@ -80,11 +85,13 @@
 
     let mx = 0.5;
     let my = 0.5;
+    let targetMx = 0.5;
+    let targetMy = 0.5;
     window.addEventListener(
       "pointermove",
       (e) => {
-        mx = e.clientX / Math.max(window.innerWidth, 1);
-        my = 1.0 - e.clientY / Math.max(window.innerHeight, 1);
+        targetMx = e.clientX / Math.max(window.innerWidth, 1);
+        targetMy = 1.0 - e.clientY / Math.max(window.innerHeight, 1);
       },
       { passive: true }
     );
@@ -104,6 +111,8 @@
     function frame(now) {
       if (!document.hidden && canvas.offsetParent !== null) {
         if (canvas.width <= 1 || canvas.height <= 1) resize();
+        mx += (targetMx - mx) * 0.05;
+        my += (targetMy - my) * 0.05;
         gl.uniform1f(uTime, now * 0.001);
         gl.uniform2f(uMouse, mx, my);
         gl.uniform2f(uRes, canvas.width, canvas.height);
