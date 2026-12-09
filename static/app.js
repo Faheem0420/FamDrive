@@ -306,12 +306,12 @@ function renderStorageStats(s) {
   $("storage-total-gb").textContent = `${fmtBytes(s.disk_free_bytes)} free`;
   $("storage-meta-sub").textContent =
     s.compressed_files > 0
-      ? `${s.compressed_files} compressed file(s) • ${fmtBytes(s.disk_free_bytes)} free on SSD`
-      : `${fmtBytes(s.disk_free_bytes)} free of ${fmtBytes(total)} SSD`;
+      ? `${s.compressed_files} file(s) shrunk • ${fmtBytes(s.disk_free_bytes)} free`
+      : `${fmtBytes(s.disk_free_bytes)} free of ${fmtBytes(total)}`;
 
   const savedPill = $("storage-saved-pill");
   if (s.saved_bytes > 0) {
-    savedPill.textContent = `${fmtBytes(s.saved_bytes)} zstd saved`;
+    savedPill.textContent = `${fmtBytes(s.saved_bytes)} freed`;
     savedPill.classList.remove("hidden");
   } else {
     savedPill.classList.add("hidden");
@@ -346,15 +346,15 @@ async function handleCompressionToggle(enabled) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ enabled }),
   });
-  showToast(`Lossless compression ${out.enabled ? "enabled" : "paused"}`);
+  showToast(`Space Saver ${out.enabled ? "turned on" : "turned off"}`);
 }
 
 async function handleOptimizeExisting() {
   const res = await api("/api/compression/optimize", { method: "POST" });
   showToast(
     res.compressed > 0
-      ? `Compressed ${res.compressed} file(s), saved ${fmtBytes(res.saved_bytes)}`
-      : "No extra savings found on existing files"
+      ? `Freed up ${fmtBytes(res.saved_bytes)} across ${res.compressed} file(s)`
+      : "Your files are already as compact as possible"
   );
   await refreshStorage();
   if (state.activeTab === "files") loadFiles(state.currentPath);
@@ -448,14 +448,23 @@ function populateInspector(item) {
     box.innerHTML = fileTypeSvg(item);
   }
 
+  const kindNames = {
+    image: "Photo",
+    video: "Video",
+    audio: "Audio",
+    pdf: "PDF Document",
+    text: "Text File",
+    other: "File",
+  };
+  const friendlyKind = kindNames[item.kind] || "File";
   $("insp-name").textContent = item.name;
   $("insp-kind").textContent = item.compressed
-    ? `${item.kind.toUpperCase()} • Compressed (${item.algo || "zstd"})`
-    : `${item.kind.toUpperCase()} • Native file`;
+    ? `${friendlyKind} • Space Saver`
+    : friendlyKind;
   $("insp-orig").textContent = fmtBytes(item.size);
   $("insp-disk").textContent = fmtBytes(item.disk_size);
   $("insp-saved").textContent = item.compressed ? `-${item.saved_pct}% (${fmtBytes(item.saved_bytes)})` : "0%";
-  $("insp-mime").textContent = item.mime || "-";
+  $("insp-mime").textContent = friendlyKind;
   $("insp-date").textContent = fmtDate(item.mtime);
   $("insp-path").textContent = `/${item.path}`;
 
@@ -483,7 +492,7 @@ function openMobileSheet(item) {
   $("sheet-file-meta").textContent = item.is_dir
     ? `Folder • ${item.child_count || 0} item(s)`
     : item.compressed
-      ? `${fmtBytes(item.disk_size)} on SSD (-${item.saved_pct}% ${item.algo})`
+      ? `${fmtBytes(item.disk_size)} stored (${item.saved_pct}% smaller)`
       : `${fmtBytes(item.size)} • ${fmtDate(item.mtime)}`;
 
   const acts = $("sheet-actions");
@@ -631,10 +640,10 @@ function renderFileList(items) {
     const isSelected = item.path === state.selectedPath;
     row.className = `file-row${isSelected ? " selected" : ""}`;
     const meta = item.compressed
-      ? `${fmtBytes(item.disk_size)} on SSD (from ${fmtBytes(item.size)})`
+      ? `${fmtBytes(item.disk_size)} stored (from ${fmtBytes(item.size)})`
       : fmtBytes(item.size);
     const compPill = item.compressed
-      ? `<span class="pill green ml-xs">-${item.saved_pct}% ${esc(item.algo)}</span>`
+      ? `<span class="pill green ml-xs">-${item.saved_pct}% smaller</span>`
       : "";
     row.innerHTML = `
       <div class="file-main">
@@ -770,7 +779,7 @@ $("btn-upload-cancel").addEventListener("click", async () => {
   if (uid) {
     await api(`/api/upload/${encodeURIComponent(uid)}`, { method: "DELETE" }).catch(() => {});
   }
-  showToast("Upload cancelled and temp chunks cleared");
+  showToast("Upload cancelled");
 });
 
 async function uploadChunkWithRetry(uploadId, index, blob, attempts = 3) {
@@ -975,11 +984,11 @@ async function loadPairQr() {
   const warnEl = $("lan-http-warn");
   if (data.lan_reachable === false && activeBase.startsWith("http://")) {
     warnEl.textContent =
-      "Server started in local-only mode (127.0.0.1) — phone cannot reach Wi-Fi IP. Start Remote Tunnel or restart without --local-only.";
+      "Local-only mode is on — phones on Wi-Fi can't connect yet. Turn on Remote Access or restart normally.";
     warnEl.classList.remove("hidden");
   } else if (activeBase.startsWith("http://")) {
     warnEl.textContent =
-      "Using plain HTTP on local Wi-Fi — only pair devices on trusted home Wi-Fi or start the Remote Tunnel for HTTPS.";
+      "Connected on home Wi-Fi. Turn on Remote Access for secure access away from home.";
     warnEl.classList.remove("hidden");
   } else {
     warnEl.classList.add("hidden");
@@ -1000,44 +1009,44 @@ async function refreshTunnelStatus() {
   errEl.textContent = snap.error || "";
 
   if (snap.status === "running") {
-    pill.textContent = "Live Over HTTPS";
+    pill.textContent = "Connected";
     pill.className = "pill green";
     topDot.classList.add("live");
-    topTxt.textContent = "Tunnel HTTPS";
-    mobTxt.textContent = "Cloudflare HTTPS Active";
-    btn.textContent = "Stop Tunnel";
+    topTxt.textContent = "Remote On";
+    mobTxt.textContent = "Connected away from home";
+    btn.textContent = "Turn Off Remote Access";
     btn.className = "btn danger pill-btn";
     btn.disabled = false;
     urlBox.classList.remove("hidden");
     $("tunnel-url-input").value = snap.public_url || "";
     $("tunnel-open-link").href = snap.public_url || "#";
   } else if (snap.status === "downloading" || snap.status === "starting") {
-    pill.textContent = snap.status === "downloading" ? "Downloading cloudflared..." : "Starting Bridge...";
+    pill.textContent = snap.status === "downloading" ? "Setting up Remote Access..." : "Connecting...";
     pill.className = "pill";
     topDot.classList.remove("live");
-    topTxt.textContent = "Starting Tunnel...";
+    topTxt.textContent = "Connecting...";
     mobTxt.textContent = pill.textContent;
     btn.textContent = "Stop";
     btn.className = "btn secondary pill-btn";
     btn.disabled = false;
     urlBox.classList.add("hidden");
   } else if (snap.status === "error") {
-    pill.textContent = "Error";
+    pill.textContent = "Couldn't Connect";
     pill.className = "pill";
     topDot.classList.remove("live");
-    topTxt.textContent = "Tunnel Error";
-    mobTxt.textContent = "Error (check Phone & Remote)";
-    btn.textContent = "Retry Remote Tunnel";
+    topTxt.textContent = "Remote Error";
+    mobTxt.textContent = "Couldn't connect";
+    btn.textContent = "Try Again";
     btn.className = "btn primary pill-btn";
     btn.disabled = false;
     urlBox.classList.add("hidden");
   } else {
-    pill.textContent = "Local Wi-Fi Only";
+    pill.textContent = "Home Wi-Fi Only";
     pill.className = "pill";
     topDot.classList.remove("live");
-    topTxt.textContent = "Local Wi-Fi";
-    mobTxt.textContent = "Local Wi-Fi Only";
-    btn.textContent = "Start Remote Tunnel";
+    topTxt.textContent = "Home Wi-Fi";
+    mobTxt.textContent = "Home Wi-Fi Only";
+    btn.textContent = "Turn On Remote Access";
     btn.className = "btn primary pill-btn";
     btn.disabled = false;
     urlBox.classList.add("hidden");
@@ -1072,7 +1081,7 @@ $("btn-tunnel-toggle").addEventListener("click", async () => {
 
 $("btn-tunnel-copy").addEventListener("click", async () => {
   await navigator.clipboard.writeText($("tunnel-url-input").value).catch(() => {});
-  showToast("HTTPS tunnel link copied");
+  showToast("Remote link copied");
 });
 
 $("btn-refresh-qr").addEventListener("click", loadPairQr);
@@ -1141,14 +1150,14 @@ async function loadShares() {
   data.shares.forEach((s) => {
     const row = document.createElement("div");
     row.className = "file-row";
-    const status = s.expired ? "Expired" : s.exhausted ? "Burned" : "Active";
-    const badge = s.kind === "drop" ? "Upload Drop" : (s.max_downloads === 1 ? "Burn-After-Read" : "Download");
+    const status = s.expired ? "Expired" : s.exhausted ? "Used" : "Active";
+    const badge = s.kind === "drop" ? "Upload Drop" : (s.max_downloads === 1 ? "One-Time Link" : "Download");
     row.innerHTML = `
       <div class="min-w-0">
         <div class="row-gap">
           <span class="pill">${esc(badge)}</span>
           <strong>${esc(s.label)}</strong>
-          <span class="muted tiny mono">${esc(status)} • hits: ${s.download_count}${s.max_downloads ? "/" + s.max_downloads : ""}</span>
+          <span class="muted tiny mono">${esc(status)} • Used: ${s.download_count}${s.max_downloads ? "/" + s.max_downloads : ""}</span>
         </div>
         <div class="muted tiny mono mt-xs">Target: /${esc(s.target_path)} ${s.has_passcode ? "• Passcode protected" : ""}</div>
       </div>
@@ -1190,7 +1199,7 @@ async function loadVault() {
 
   if (window.FamCloudVaultFX) {
     if (st.initialized && !st.unlocked && state.activeTab === "vault") {
-      $("vault-ring-status").textContent = "SEALED";
+      $("vault-ring-status").textContent = "LOCKED";
       window.FamCloudVaultFX.setEnergy(0.2);
       window.FamCloudVaultFX.start();
     } else {
@@ -1207,7 +1216,7 @@ async function loadVault() {
 if ($("vault-unlock-pw")) {
   $("vault-unlock-pw").addEventListener("input", () => {
     const len = $("vault-unlock-pw").value.length;
-    $("vault-ring-status").textContent = len > 0 ? "DERIVING..." : "SEALED";
+    $("vault-ring-status").textContent = len > 0 ? "UNLOCKING..." : "LOCKED";
     if (window.FamCloudVaultFX) {
       window.FamCloudVaultFX.setEnergy(0.2 + len * 0.08);
     }
@@ -1229,16 +1238,16 @@ function renderVaultItems(items) {
         ${fileTypeSvg(svgItem)}
         <div class="min-w-0">
           <div class="file-name">${esc(item.name)}</div>
-          <div class="muted tiny mono">${fmtBytes(item.size)} • AES-256-GCM</div>
+          <div class="muted tiny mono">${fmtBytes(item.size)} • Protected file</div>
         </div>
       </div>
       <div class="row-gap">
-        <a class="btn secondary small" href="/api/vault/download/${encId}">Decrypt &amp; Download</a>
+        <a class="btn secondary small" href="/api/vault/download/${encId}">Download</a>
         <button class="btn danger small act-vdel" type="button">Delete</button>
       </div>
     `;
     row.querySelector(".act-vdel").addEventListener("click", async () => {
-      if (!confirm(`Permanently delete encrypted "${item.name}"?`)) return;
+      if (!confirm(`Permanently delete "${item.name}" from Vault?`)) return;
       await api(`/api/vault/items/${encId}`, { method: "DELETE" });
       loadVault();
     });
@@ -1249,7 +1258,7 @@ function renderVaultItems(items) {
 $("vault-setup-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   const pw = $("vault-setup-pw").value;
-  if (pw !== $("vault-setup-pw2").value) return showToast("Vault passphrases do not match");
+  if (pw !== $("vault-setup-pw2").value) return showToast("Vault passwords do not match");
   try {
     const out = await api("/api/vault/setup", {
       method: "POST",
@@ -1307,9 +1316,9 @@ $("vault-recover-form").addEventListener("submit", async (e) => {
       $("recovery-key-text").textContent = out.recovery_key;
       $("recovery-qr-box").innerHTML = out.recovery_qr_svg;
       $("vault-recovery-card").classList.remove("hidden");
-      showToast("Passphrase reset. Save your new rotated Emergency Key.");
+      showToast("Password reset. Save your new Recovery Key.");
     } else {
-      showToast("Vault passphrase reset & unlocked");
+      showToast("Vault password reset & unlocked");
       loadVault();
     }
   } catch (err) {
@@ -1334,7 +1343,7 @@ $("vault-file-input").addEventListener("change", async (e) => {
   try {
     for (let i = 0; i < picked.length; i++) {
       const file = picked[i];
-      $("upload-status-text").textContent = `Encrypting ${file.name} (${i + 1}/${picked.length})...`;
+      $("upload-status-text").textContent = `Adding ${file.name} to Vault (${i + 1}/${picked.length})...`;
       $("upload-pct").textContent = "";
       $("upload-bar").value = Math.round((i / picked.length) * 100);
       const fd = new FormData();
@@ -1342,7 +1351,7 @@ $("vault-file-input").addEventListener("change", async (e) => {
       await api("/api/vault/upload", { method: "POST", body: fd });
       $("upload-bar").value = Math.round(((i + 1) / picked.length) * 100);
     }
-    showToast(`Encrypted ${picked.length} file(s) into Vault`);
+    showToast(`Added ${picked.length} file(s) to Vault`);
     loadVault();
   } catch (err) {
     showToast(err.message + (err.status === 413 ? " (100 MB per-file Vault limit)" : ""));

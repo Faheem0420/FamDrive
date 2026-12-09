@@ -143,15 +143,15 @@
           <img src="/static/assets/logo-mark.webp" alt="FamCloud">
           <span>FamCloud</span>
         </div>
-        <span class="mono tiny">Private SSD Cloud • Zero Hosting Fees</span>
+        <span class="tiny">Private Home Cloud • No Monthly Fees</span>
       </div>
 
       <div class="sky-hero-copy">
         <h1 class="sky-hero-title">
-          Your Laptop SSD,<br>
+          Your Personal Cloud,<br>
           <span class="sky-hero-italic">store, stream, access</span> Anywhere
         </h1>
-        <p class="sky-hero-sub">Lossless Zstd compression, AES-256-GCM Locked Vault, and instant phone pairing straight from your own disk.</p>
+        <p class="sky-hero-sub">Keep your photos, videos, and private files safely on your own computer — accessible from any phone.</p>
       </div>
 
       <div class="auth-card">
@@ -162,7 +162,7 @@
         <div id="setup-panel" class="hidden stack">
           <div>
             <h2>Create your drive password</h2>
-            <p class="muted small">First-time setup. Stored locally with scrypt hashing — no external account required.</p>
+            <p class="muted small">First-time setup. No account or subscription needed — everything stays on this computer.</p>
           </div>
           <form id="setup-form" class="stack">
             <input type="password" id="setup-pw" placeholder="Choose a password (min 8 chars)" minlength="8" required>
@@ -191,13 +191,13 @@
               <svg class="icon"><use href="#ic-arrow-r"/></svg>
             </button>
           </form>
-          <p class="subtle-text tiny">Forgot password? Run <code class="mono">python run.py --reset-password</code> on this computer.</p>
+          <p class="subtle-text tiny">Forgot password? Ask the computer owner to run the password reset command on the host laptop.</p>
         </div>
 
         <p id="auth-error" class="error-text mt-xs hidden"></p>
         <div class="auth-footer-meta">
-          <span>scrypt + HTTPOnly cookie</span>
-          <code>v1.3</code>
+          <span>Private &amp; stored on this computer</span>
+          <span>FamCloud</span>
         </div>
       </div>
     </div>
@@ -212,7 +212,7 @@
           <img src="/static/assets/logo-mark.webp" class="brand-mark-img" alt="FamCloud">
           <div>
             <div class="brand-wordmark">Fam<span>Cloud</span></div>
-            <div class="brand-sub">Local Personal Cloud</div>
+            <div class="brand-sub">Personal Cloud</div>
           </div>
         </div>
 
@@ -243,11 +243,11 @@
       <div class="sidebar-footer">
         <div class="compress-box">
           <label class="checkbox-row row-between tiny">
-            <span>Lossless (<span id="compress-engine" class="mono">zstd</span>)</span>
+            <span>Space Saver <span id="compress-engine" class="hidden">zstd</span></span>
             <input type="checkbox" id="compress-toggle" checked>
           </label>
-          <p class="subtle-text tiny">Bit-exact SSD compression for docs &amp; archives.</p>
-          <button id="btn-optimize-existing" class="btn ghost small full" type="button">Optimize Existing Files</button>
+          <p class="subtle-text tiny">Shrinks files automatically without losing quality.</p>
+          <button id="btn-optimize-existing" class="btn ghost small full" type="button">Free Up Space Now</button>
         </div>
         <button id="logout-btn" class="btn ghost full" type="button">
           <svg class="icon icon-sm"><use href="#ic-logout"/></svg>
@@ -272,7 +272,7 @@
           </div>
           <span id="topbar-tunnel-chip" class="status-chip desktop-only-btn">
             <span id="topbar-tunnel-dot" class="status-dot"></span>
-            <span id="topbar-tunnel-text">Local Wi-Fi</span>
+            <span id="topbar-tunnel-text">Home Wi-Fi</span>
           </span>
         </div>
         <div class="topbar-actions">
@@ -337,10 +337,10 @@
             <div class="storage-meta-col">
               <div class="storage-meta-head">
                 <div>
-                  <h2 class="storage-meta-title">SSD Storage &amp; Savings</h2>
-                  <p id="storage-meta-sub" class="storage-meta-sub">Checking local disk capacity...</p>
+                  <h2 class="storage-meta-title">Storage</h2>
+                  <p id="storage-meta-sub" class="storage-meta-sub">Checking available space...</p>
                 </div>
-                <span id="storage-saved-pill" class="saved-badge-dark hidden">0 B saved</span>
+                <span id="storage-saved-pill" class="saved-badge-dark hidden">0 B freed</span>
               </div>
               <div class="cat-grid">
                 <div class="cat-tile">
@@ -413,15 +413,15 @@
             </div>
             <hr class="divider">
             <div class="stack">
-              <div class="small"><strong>Property</strong></div>
+              <div class="small"><strong>File Info</strong></div>
               <div class="inspector-prop-row"><span class="muted">Original Size</span><span id="insp-orig" class="mono tabular">-</span></div>
-              <div class="inspector-prop-row"><span class="muted">On Disk</span><span id="insp-disk" class="mono tabular">-</span></div>
-              <div class="inspector-prop-row"><span class="muted">Saved</span><span id="insp-saved" class="mono saved-text tabular">-</span></div>
+              <div class="inspector-prop-row"><span class="muted">Stored Size</span><span id="insp-disk" class="mono tabular">-</span></div>
+              <div class="inspector-prop-row"><span class="muted">Space Freed</span><span id="insp-saved" class="mono saved-text tabular">-</span></div>
             </div>
             <hr class="divider">
             <div class="stack">
               <div class="small"><strong>More Details</strong></div>
-              <div class="inspector-prop-row"><span class="muted">MIME</span><span id="insp-mime" class="mono tiny">-</span></div>
+              <div class="inspector-prop-row"><span class="muted">File Type</span><span id="insp-mime" class="tiny">-</span></div>
               <div class="inspector-prop-row"><span class="muted">Modified</span><span id="insp-date" class="tiny">-</span></div>
               <div class="tiny muted">Path</div>
               <div id="insp-path" class="inspector-path-box">/</div>
@@ -455,23 +455,23 @@
               <h2>Pair Your Phone</h2>
               <button id="btn-refresh-qr" class="btn ghost small pill-btn" type="button">New QR</button>
             </div>
-            <p class="muted small mt-xs">Scan this single-use QR code to sign in on your phone instantly. Switches to HTTPS automatically when Remote Tunnel is live.</p>
+            <p class="muted small mt-xs">Scan this one-time QR code to sign in on your phone instantly. Works on home Wi-Fi or automatically over Remote Access.</p>
             <div id="qr-container" class="qr-box">Loading QR...</div>
             <div class="row-between small muted mt-sm">
-              <span>Active Address:</span>
+              <span>Current Link:</span>
               <code id="lan-url-text" class="mono tiny">...</code>
             </div>
-            <p id="lan-http-warn" class="http-warn hidden mt-xs">Using plain HTTP on local Wi-Fi — only pair devices on trusted home Wi-Fi or start the Remote Tunnel for HTTPS.</p>
+            <p id="lan-http-warn" class="http-warn hidden mt-xs">Connected on home Wi-Fi. Turn on Remote Access for secure access away from home.</p>
           </div>
 
           <div class="card stack">
             <div class="row-between">
-              <h2>Remote Access (Cloudflare)</h2>
-              <span id="tunnel-pill" class="pill">Local Wi-Fi Only</span>
+              <h2>Remote Access</h2>
+              <span id="tunnel-pill" class="pill">Home Wi-Fi Only</span>
             </div>
-            <p class="muted small">Open an encrypted bridge so your phone can reach this laptop's SSD from 5G or university Wi-Fi. Uses official <code class="mono">cloudflared</code> with zero account needed.</p>
+            <p class="muted small">Reach your files on this computer from anywhere (5G or another Wi-Fi network). No extra account needed.</p>
             <div class="row-gap">
-              <button id="btn-tunnel-toggle" class="btn primary pill-btn" type="button">Start Remote Tunnel</button>
+              <button id="btn-tunnel-toggle" class="btn primary pill-btn" type="button">Turn On Remote Access</button>
             </div>
             <div id="tunnel-url-box" class="hidden stack">
               <div class="row-gap">
@@ -479,13 +479,13 @@
                 <button id="btn-tunnel-copy" class="btn ghost small" type="button">Copy</button>
                 <a id="tunnel-open-link" class="btn secondary small" target="_blank" rel="noopener">Open</a>
               </div>
-              <p class="subtle-text tiny">All 2 MB chunked uploads stay well below Cloudflare's 100 MB per-request cap.</p>
+              <p class="subtle-text tiny">Large photos and videos upload smoothly in small parts.</p>
             </div>
             <p id="tunnel-error" class="error-text hidden"></p>
 
             <hr class="divider">
             <h3>Quick Phone Drop</h3>
-            <p class="muted small">Select photos or videos right from your camera roll (resumable 2 MB chunks).</p>
+            <p class="muted small">Pick photos or videos straight from your phone.</p>
             <button id="btn-quick-drop" class="btn secondary big-drop pill-btn" type="button">
               <svg class="icon"><use href="#ic-upload"/></svg>
               <span>Choose Photos / Videos to Upload</span>
@@ -504,7 +504,7 @@
             <span>New Upload Drop Link</span>
           </button>
         </div>
-        <p class="muted small mb-sm">Create normal download links, <strong>Burn-After-Reading</strong> 1-time links, or <strong>Upload Drop Links</strong> where friends can upload straight into a folder without seeing existing files.</p>
+        <p class="muted small mb-sm">Create normal download links, <strong>One-Time Links</strong> that expire after 1 download, or <strong>Upload Drop Links</strong> where friends can send files without seeing yours.</p>
         <div id="shares-list" class="stack mt-md"></div>
         <div id="shares-empty" class="empty-state hidden">
           <h3>No active links</h3>
@@ -516,17 +516,17 @@
       <section id="tab-vault" class="tab-panel hidden">
         <div id="vault-setup-card" class="card narrow hidden stack">
           <h2>Set Up Locked Vault</h2>
-          <p class="muted small">Files inside your Vault are encrypted with <strong>AES-256-GCM</strong> on disk. You will receive a one-time Emergency Recovery Key.</p>
+          <p class="muted small">Files inside your Vault are protected with a separate password so nobody else on this computer can read them. You will receive a one-time Emergency Recovery Key.</p>
           <form id="vault-setup-form" class="stack">
-            <input type="password" id="vault-setup-pw" placeholder="Vault passphrase (min 8 chars)" minlength="8" required>
-            <input type="password" id="vault-setup-pw2" placeholder="Confirm vault passphrase" minlength="8" required>
-            <button type="submit" class="btn primary">Create Encrypted Vault</button>
+            <input type="password" id="vault-setup-pw" placeholder="Vault password (min 8 chars)" minlength="8" required>
+            <input type="password" id="vault-setup-pw2" placeholder="Confirm vault password" minlength="8" required>
+            <button type="submit" class="btn primary">Create Private Vault</button>
           </form>
         </div>
 
         <div id="vault-recovery-card" class="card narrow hidden stack">
           <h2>Save Your Emergency Recovery Key</h2>
-          <p class="muted small">Shown <strong>only once</strong>. If you forget your vault passphrase, this key is the only way to recover encrypted files.</p>
+          <p class="muted small">Shown <strong>only once</strong>. If you forget your vault password, this key is the only way to unlock your private files.</p>
           <div class="recovery-print-box" id="recovery-print-area">
             <div class="recovery-code" id="recovery-key-text"></div>
             <div id="recovery-qr-box" class="qr-box small-qr"></div>
@@ -541,11 +541,11 @@
           <div>
             <span class="vault-badge-dark">
               <svg class="icon icon-sm"><use href="#ic-shield"/></svg>
-              <span>AES-256-GCM ENCRYPTED</span>
+              <span>PRIVATE VAULT</span>
             </span>
           </div>
-          <h2>Enter passphrase to unlock</h2>
-          <p class="muted tiny">Auto-locks after 15 minutes of inactivity. Keys live in RAM only.</p>
+          <h2>Enter password to unlock</h2>
+          <p class="muted tiny">Locks automatically after 15 minutes for your privacy.</p>
 
           <div class="vault-ring-box">
             <canvas id="vault-aura-canvas" width="224" height="224" aria-hidden="true"></canvas>
@@ -553,14 +553,14 @@
               <div class="vault-lock-emblem">
                 <svg class="icon"><use href="#ic-lock"/></svg>
               </div>
-              <span id="vault-ring-status" class="vault-ring-status">SEALED</span>
+              <span id="vault-ring-status" class="vault-ring-status">LOCKED</span>
             </div>
           </div>
 
           <form id="vault-unlock-form" class="stack">
             <div class="input-wrap">
-              <input type="password" id="vault-unlock-pw" placeholder="Vault passphrase" required>
-              <button type="button" id="toggle-vault-pw" class="eye-btn" aria-label="Show passphrase">
+              <input type="password" id="vault-unlock-pw" placeholder="Vault password" required>
+              <button type="button" id="toggle-vault-pw" class="eye-btn" aria-label="Show password">
                 <svg class="icon"><use href="#ic-eye"/></svg>
               </button>
             </div>
@@ -568,11 +568,11 @@
           </form>
 
           <details class="mt-xs">
-            <summary class="muted tiny link-like">Forgot passphrase? Recover with Emergency Key</summary>
+            <summary class="muted tiny link-like">Forgot password? Recover with Emergency Key</summary>
             <form id="vault-recover-form" class="stack mt-sm">
               <input type="text" id="vault-recover-key" placeholder="XXXX-XXXX-..." required>
-              <input type="password" id="vault-recover-newpw" placeholder="New vault passphrase (min 8 chars)" minlength="8" required>
-              <button type="submit" class="btn secondary full">Reset Passphrase &amp; Unlock</button>
+              <input type="password" id="vault-recover-newpw" placeholder="New vault password (min 8 chars)" minlength="8" required>
+              <button type="submit" class="btn secondary full">Reset Password &amp; Unlock</button>
             </form>
           </details>
         </div>
@@ -581,12 +581,12 @@
           <div class="panel-head">
             <div class="row-gap">
               <h2>Locked Vault</h2>
-              <span class="pill green">AES-256-GCM Unlocked</span>
+              <span class="pill green">Unlocked</span>
             </div>
             <div class="row-gap">
               <button id="btn-vault-upload" class="btn primary pill-btn small" type="button">
                 <svg class="icon icon-sm"><use href="#ic-plus"/></svg>
-                <span>Encrypt &amp; Upload</span>
+                <span>Add Private Files</span>
               </button>
               <button id="btn-vault-lock" class="btn ghost pill-btn small" type="button">
                 <svg class="icon icon-sm"><use href="#ic-lock"/></svg>
@@ -598,7 +598,7 @@
           <div id="vault-list" class="files-list"></div>
           <div id="vault-empty" class="empty-state hidden">
             <h3>Your Locked Vault is empty</h3>
-            <p class="muted small mt-xs">Store passports, tax PDFs, or sensitive backups encrypted on disk.</p>
+            <p class="muted small mt-xs">Keep passports, tax PDFs, or sensitive documents protected here.</p>
           </div>
         </div>
       </section>
@@ -658,14 +658,14 @@
         </div>
         <div class="compress-box">
           <label class="checkbox-row row-between small">
-            <span>Lossless Compression</span>
+            <span>Space Saver</span>
             <input type="checkbox" id="mob-compress-toggle" checked>
           </label>
-          <button id="mob-btn-optimize" class="btn ghost small full" type="button">Optimize Existing Files</button>
+          <button id="mob-btn-optimize" class="btn ghost small full" type="button">Free Up Space Now</button>
         </div>
         <div class="compress-box">
-          <div class="small"><strong>Remote Tunnel</strong></div>
-          <div id="mob-tunnel-status" class="tiny muted">Local Wi-Fi Only</div>
+          <div class="small"><strong>Remote Access</strong></div>
+          <div id="mob-tunnel-status" class="tiny muted">Home Wi-Fi Only</div>
         </div>
         <button id="mob-btn-new-folder" class="btn ghost full" type="button">
           <svg class="icon icon-sm"><use href="#ic-plus"/></svg>
@@ -715,7 +715,7 @@
         <label class="small">Passcode (optional) <input type="text" id="share-passcode" placeholder="Leave blank for open link"></label>
         <label class="small">Expires in hours (optional) <input type="number" id="share-hours" min="1" placeholder="e.g. 24"></label>
         <label id="burn-row" class="checkbox-row small">
-          <input type="checkbox" id="share-burn"> Burn after reading (delete access after 1 download)
+          <input type="checkbox" id="share-burn"> One-time download (expires after 1 use)
         </label>
         <label id="drop-limit-row" class="small hidden">Max uploads (default 20)
           <input type="number" id="share-max-uploads" min="1" value="20">

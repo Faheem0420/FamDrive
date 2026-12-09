@@ -26,7 +26,7 @@ async function loadMeta() {
   if (meta.status !== "active") {
     errBox.classList.remove("hidden");
     document.getElementById("share-err-title").textContent =
-      meta.status === "exhausted" ? "Burned After Reading" : "Link Expired";
+      meta.status === "exhausted" ? "Link Already Used" : "Link Expired";
     document.getElementById("share-err-msg").textContent =
       meta.status === "exhausted"
         ? "This one-time download link has already been used."

@@ -739,7 +739,7 @@ def create_app(
             "<canvas id='sky-webgl-canvas' class='sky-canvas' aria-hidden='true'></canvas>"
             "<div class='pair-card'>"
             "<img src='/static/assets/logo-full.webp' class='pair-logo' alt='FamCloud'>"
-            "<div class='pair-badge'>Single-Use Verified Token</div>"
+            "<div class='pair-badge'>One-Time Phone Login</div>"
             "<h2 class='pair-title'>Pair This Phone</h2>"
             "<p class='pair-desc'>Tap below to authorize this device onto your private FamCloud drive without typing your password.</p>"
             f"<form method='POST' action='/pair/{safe_token}'>"
@@ -775,7 +775,7 @@ def create_app(
                 "<canvas id='sky-webgl-canvas' class='sky-canvas' aria-hidden='true'></canvas>"
                 "<div class='pair-card'>"
                 "<img src='/static/assets/logo-full.webp' class='pair-logo' alt='FamCloud'>"
-                "<h2 class='pair-title'>Pairing Verification Failed</h2>"
+                "<h2 class='pair-title'>Couldn't Verify Device</h2>"
                 "<p class='pair-desc'>Open the pairing link directly from your QR code and try again.</p>"
                 "</div><script src='/static/fx3d.js'></script></body></html>",
                 status_code=403,
